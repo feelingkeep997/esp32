@@ -33,85 +33,89 @@
 #include <string.h>
 #include <stdbool.h>
 
+// 最大整包长度（帧头 6 + 载荷最大 255 + CRC 2，留余量）
 #define MAVLINK_MAX_PACKET_LEN 280
+// 解析通道编号（本实现只有一条通道，保留参数是为了与官方 API 形参一致）
 #define MAVLINK_COMM_0 0
 
-// Message IDs
-#define MAVLINK_MSG_ID_HEARTBEAT              0
-#define MAVLINK_MSG_ID_EXTENDED_SYS_STATE     245
-#define MAVLINK_MSG_ID_ATTITUDE_QUATERNION    31
-#define MAVLINK_MSG_ID_RC_CHANNELS_RAW        35
-#define MAVLINK_MSG_ID_ACTUATOR_CONTROL_TARGET 26
-#define MAVLINK_MSG_ID_SCALED_IMU             26  // Note: conflicts, use raw
-#define MAVLINK_MSG_ID_PARAM_VALUE            22
-#define MAVLINK_MSG_ID_PARAM_REQUEST_LIST     21
-#define MAVLINK_MSG_ID_PARAM_REQUEST_READ     20
-#define MAVLINK_MSG_ID_PARAM_SET              23
-#define MAVLINK_MSG_ID_MISSION_REQUEST_LIST   43
-#define MAVLINK_MSG_ID_MISSION_COUNT          44
-#define MAVLINK_MSG_ID_SERIAL_CONTROL         126
-#define MAVLINK_MSG_ID_SET_ATTITUDE_TARGET    82
-#define MAVLINK_MSG_ID_SET_ACTUATOR_CONTROL_TARGET 26
-#define MAVLINK_MSG_ID_LOG_REQUEST_DATA       119
-#define MAVLINK_MSG_ID_LOG_DATA               120
-#define MAVLINK_MSG_ID_COMMAND_LONG           76
-#define MAVLINK_MSG_ID_AUTOPILOT_VERSION      148
-#define MAVLINK_MSG_ID_COMMAND_ACK            77
+// ---------- 消息 ID（注意：精简实现存在 ID 冲突，见文件头风险说明） ----------
+#define MAVLINK_MSG_ID_HEARTBEAT              0    // 心跳（在线状态/模式/解锁标志）
+#define MAVLINK_MSG_ID_EXTENDED_SYS_STATE     245  // 扩展状态：在地面/空中
+#define MAVLINK_MSG_ID_ATTITUDE_QUATERNION    31   // 姿态四元数 + 三轴角速率
+#define MAVLINK_MSG_ID_RC_CHANNELS_RAW        35   // 遥控原始通道值
+#define MAVLINK_MSG_ID_ACTUATOR_CONTROL_TARGET 26  // 执行器控制量（这里装 4 路电机输出）
+#define MAVLINK_MSG_ID_SCALED_IMU             26   // 原始 IMU —— 注意：与上一条冲突！
+#define MAVLINK_MSG_ID_PARAM_VALUE            22   // 参数值（参数协议的回包）
+#define MAVLINK_MSG_ID_PARAM_REQUEST_LIST     21   // 请求列出全部参数
+#define MAVLINK_MSG_ID_PARAM_REQUEST_READ     20   // 请求读取单个参数
+#define MAVLINK_MSG_ID_PARAM_SET              23   // 设置（写入）参数
+#define MAVLINK_MSG_ID_MISSION_REQUEST_LIST   43   // 请求任务列表
+#define MAVLINK_MSG_ID_MISSION_COUNT          44   // 任务总数（本机固定回 0）
+#define MAVLINK_MSG_ID_SERIAL_CONTROL         126  // 串口控制（双向承载控制台文本/命令）
+#define MAVLINK_MSG_ID_SET_ATTITUDE_TARGET    82   // 地面站下发目标姿态/推力
+#define MAVLINK_MSG_ID_SET_ACTUATOR_CONTROL_TARGET 26 // —— 同样占用 26（冲突）
+#define MAVLINK_MSG_ID_LOG_REQUEST_DATA       119  // 请求日志数据段
+#define MAVLINK_MSG_ID_LOG_DATA               120  // 日志数据段
+#define MAVLINK_MSG_ID_COMMAND_LONG           76   // 通用长命令（解锁/上锁、切模式）
+#define MAVLINK_MSG_ID_AUTOPILOT_VERSION      148  // 自驾仪版本/能力
+#define MAVLINK_MSG_ID_COMMAND_ACK            77   // 命令应答（接受/不支持）
 
-#define MAVLINK_MSG_ID_SCALED_IMU_REAL        26
+#define MAVLINK_MSG_ID_SCALED_IMU_REAL        26   // "真实" SCALED_IMU 的占位别名
 
-// MAVLink enums
-#define MAV_TYPE_QUADROTOR 2
-#define MAV_AUTOPILOT_GENERIC 3
-#define MAV_COMP_ID_AUTOPILOT1 1
-#define MAV_MODE_FLAG_SAFETY_ARMED 128
-#define MAV_MODE_FLAG_STABILIZE_ENABLED 4
-#define MAV_MODE_FLAG_AUTO_ENABLED 16
-#define MAV_MODE_FLAG_MANUAL_INPUT_ENABLED 64
-#define MAV_STATE_STANDBY 3
-#define MAV_VTOL_STATE_UNDEFINED 0
-#define MAV_LANDED_STATE_ON_GROUND 1
-#define MAV_LANDED_STATE_IN_AIR 2
-#define MAV_PARAM_TYPE_REAL32 9
-#define MAV_MISSION_TYPE_MISSION 0
-#define SERIAL_CONTROL_DEV_SHELL 4
-#define SERIAL_CONTROL_FLAG_MULTI 2
-#define ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE 7
-#define MAV_CMD_REQUEST_MESSAGE 512
-#define MAV_CMD_COMPONENT_ARM_DISARM 400
-#define MAV_CMD_DO_SET_MODE 176
-#define MAV_PROTOCOL_CAPABILITY_PARAM_FLOAT 2
-#define MAV_PROTOCOL_CAPABILITY_MAVLINK2 1
-#define MAV_RESULT_ACCEPTED 0
-#define MAV_RESULT_UNSUPPORTED 1
+// ---------- MAVLink 枚举（仅收录本项目用到的取值） ----------
+#define MAV_TYPE_QUADROTOR 2        // 机型：四旋翼
+#define MAV_AUTOPILOT_GENERIC 3     // 自驾仪类型：通用
+#define MAV_COMP_ID_AUTOPILOT1 1    // 组件 ID：1 号自驾仪
+#define MAV_MODE_FLAG_SAFETY_ARMED 128     // 模式标志位：已解锁
+#define MAV_MODE_FLAG_STABILIZE_ENABLED 4  // 模式标志位：自稳使能
+#define MAV_MODE_FLAG_AUTO_ENABLED 16      // 模式标志位：自动模式使能
+#define MAV_MODE_FLAG_MANUAL_INPUT_ENABLED 64 // 模式标志位：接受手动输入
+#define MAV_STATE_STANDBY 3         // 系统状态：待命
+#define MAV_VTOL_STATE_UNDEFINED 0  // VTOL 状态：不适用/未定义
+#define MAV_LANDED_STATE_ON_GROUND 1 // 着陆状态：在地面
+#define MAV_LANDED_STATE_IN_AIR 2    // 着陆状态：在空中
+#define MAV_PARAM_TYPE_REAL32 9     // 参数类型：32 位浮点
+#define MAV_MISSION_TYPE_MISSION 0  // 任务类型：普通任务
+#define SERIAL_CONTROL_DEV_SHELL 4  // SERIAL_CONTROL 设备：shell（控制台）
+#define SERIAL_CONTROL_FLAG_MULTI 2 // SERIAL_CONTROL 标志：后面还有分片
+#define ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE 7 // SET_ATTITUDE_TARGET 掩码位：忽略姿态
+#define MAV_CMD_REQUEST_MESSAGE 512      // 命令：请求指定消息
+#define MAV_CMD_COMPONENT_ARM_DISARM 400 // 命令：解锁(1)/上锁(0)
+#define MAV_CMD_DO_SET_MODE 176          // 命令：设置飞行模式
+#define MAV_PROTOCOL_CAPABILITY_PARAM_FLOAT 2 // 能力位：支持浮点参数
+#define MAV_PROTOCOL_CAPABILITY_MAVLINK2 1    // 能力位：支持 MAVLink v2
+#define MAV_RESULT_ACCEPTED 0      // 命令结果：已接受
+#define MAV_RESULT_UNSUPPORTED 1   // 命令结果：不支持
 
-// Field lengths
-#define MAVLINK_MSG_ID_PARAM_SET_FIELD_PARAM_ID_LEN 16
+// ---------- 关键字段长度 ----------
+#define MAVLINK_MSG_ID_PARAM_SET_FIELD_PARAM_ID_LEN 16          // 参数名字段长（含结尾 0）
 #define MAVLINK_MSG_ID_PARAM_REQUEST_READ_FIELD_PARAM_ID_LEN 16
-#define MAVLINK_MSG_ID_SERIAL_CONTROL_FIELD_DATA_LEN 70
+#define MAVLINK_MSG_ID_SERIAL_CONTROL_FIELD_DATA_LEN 70         // 控制台文本每包 70 字节
 
+// MAVLink v1 消息对象：pack 的写入目标 / parse 的解析输出
 typedef struct {
-	uint16_t len;
-	uint8_t incompat_flags;
-	uint8_t compat_flags;
-	uint8_t seq;
-	uint8_t sysid;
-	uint8_t compid;
-	uint8_t msgid;
-	uint8_t payload[MAVLINK_MAX_PACKET_LEN - 12];
-	uint16_t checksum;
+	uint16_t len;                                 // 载荷字节数
+	uint8_t incompat_flags;                       // 不兼容标志（v2 才用，v1 恒 0）
+	uint8_t compat_flags;                         // 兼容标志（v2 才用）
+	uint8_t seq;                                  // 包序号（本实现未递增）
+	uint8_t sysid;                                // 系统 ID：哪架飞机
+	uint8_t compid;                               // 组件 ID：机上哪个组件
+	uint8_t msgid;                                // 消息 ID：这条是什么消息
+	uint8_t payload[MAVLINK_MAX_PACKET_LEN - 12]; // 载荷（小端，按消息定义排布）
+	uint16_t checksum;                            // CRC 字段（本实现序列化时现算，此处未用）
 } mavlink_message_t;
 
+// 逐字节解析器的跨调用状态：每个通道一份， mavlink_parse_char 每次调用都带进来
 typedef struct {
-	uint8_t msg_received;
-	uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
-	uint16_t buffer_pos;
-	uint8_t current_rx_seq;
-	uint8_t parse_state;
-	uint8_t magic;
-	uint16_t packet_len;
-	uint16_t packet_rx_drop_count;
-	uint16_t crc_offset;
+	uint8_t msg_received;                     // 是否收到过完整包
+	uint8_t buffer[MAVLINK_MAX_PACKET_LEN];   // 组包缓冲区
+	uint16_t buffer_pos;                      // 当前写入位置
+	uint8_t current_rx_seq;                   // 最近收到的 seq（可做丢包检测，未使用）
+	uint8_t parse_state;                      // 状态机：0=找帧头 1=读长度 2=收剩余字节
+	uint8_t magic;                            // 帧头字节（应为 0xFE）
+	uint16_t packet_len;                      // 本包总长 = 载荷长 + 8
+	uint16_t packet_rx_drop_count;            // 丢包/错包计数（本实现未维护）
+	uint16_t crc_offset;                      // CRC 偏移（本实现未使用）
 } mavlink_status_t;
 
 // CRC table (MAVLink CRC-16/MCRF4XX)
@@ -150,10 +154,11 @@ static const uint16_t mavlink_crc_x25_table[256] = {
 	0x6e17,0x7e36,0x4e55,0x5e74,0x2e93,0x3eb2,0x0ed1,0x1ef0
 };
 
-// CRC seed values per message ID (simplified - only for messages we use)
+// 按消息 ID 取 CRC 种子：MAVLink 规定每种消息有专属种子，作为 CRC 的初值参与校验，
+// 目的是防止"载荷被错位解析成另一种消息"也能通过校验。
+// 注意：这张精简表只列了本项目用到的消息；未列出的消息返回 0，
+//       与标准地面站互发那些消息时 CRC 校验必然失败（官方库有完整 256 项种子表）。
 static inline uint16_t mavlink_crc_seed(uint8_t msgid) {
-	// MAVLink uses per-message CRC seeds. This is a simplified table.
-	// In the real library, each message has its own seed.
 	switch (msgid) {
 		case MAVLINK_MSG_ID_HEARTBEAT: return 50;
 		case MAVLINK_MSG_ID_PARAM_VALUE: return 220;
@@ -171,6 +176,8 @@ static inline uint16_t mavlink_crc_seed(uint8_t msgid) {
 	}
 }
 
+// CRC-16/MCRF4XX 逐字节累加（查表法）：crc = (crc<<8) ^ table[(crc>>8) ^ byte]
+// 参数 crc 为累加初值（发送/接收时都传入消息种子 mavlink_crc_seed(msgid)）
 static inline uint16_t mavlink_crc_accumulate(const uint8_t *data, uint16_t len, uint16_t crc) {
 	for (uint16_t i = 0; i < len; i++) {
 		crc = (crc << 8) ^ mavlink_crc_x25_table[((crc >> 8) ^ data[i]) & 0xFF];
@@ -178,28 +185,37 @@ static inline uint16_t mavlink_crc_accumulate(const uint8_t *data, uint16_t len,
 	return crc;
 }
 
-// Pack a message into a buffer for sending
+// 把消息序列化成可发送的字节流（MAVLink v1 帧）
+// 帧格式：0xFE | len | seq | sysid | compid | msgid | payload | crc(低字节在前)
+// CRC 计算范围：从 len 字节到载荷末尾（共 5+len 字节），初值 = 本消息的种子
+// 返回值：写入 buf 的总字节数 = 6(帧头) + len(载荷) + 2(CRC)
 static inline uint16_t mavlink_msg_to_send_buffer(uint8_t *buf, const mavlink_message_t *msg) {
-	// MAVLink v1 format: 0xFE | len | seq | sysid | compid | msgid | payload | crc
 	uint16_t payload_len = msg->len;
-	buf[0] = 0xFE; // MAVLink v1 magic
-	buf[1] = (uint8_t)payload_len;
-	buf[2] = msg->seq;
-	buf[3] = msg->sysid;
-	buf[4] = msg->compid;
-	buf[5] = msg->msgid;
-	memcpy(&buf[6], msg->payload, payload_len);
-	// CRC
+	buf[0] = 0xFE; // MAVLink v1 帧头（magic）
+	buf[1] = (uint8_t)payload_len; // 载荷长度
+	buf[2] = msg->seq;   // 包序号
+	buf[3] = msg->sysid; // 系统 ID
+	buf[4] = msg->compid;// 组件 ID
+	buf[5] = msg->msgid; // 消息 ID
+	memcpy(&buf[6], msg->payload, payload_len); // 载荷原样拷贝
+	// CRC 覆盖 buf[1..5+payload_len]，种子按消息 ID 取
 	uint16_t crc = mavlink_crc_accumulate(&buf[1], 5 + payload_len, mavlink_crc_seed(msg->msgid));
-	buf[6 + payload_len] = (uint8_t)(crc & 0xFF);
-	buf[6 + payload_len + 1] = (uint8_t)(crc >> 8);
-	return 6 + payload_len + 2; // header + payload + crc
+	buf[6 + payload_len] = (uint8_t)(crc & 0xFF);      // CRC 低字节在前（小端）
+	buf[6 + payload_len + 1] = (uint8_t)(crc >> 8);    // CRC 高字节
+	return 6 + payload_len + 2; // 帧头 + 载荷 + CRC
 }
 
-// Parse a single byte - returns true when a complete message is received
+// 逐字节解析器：每收到 1 个字节调用一次；组包完成且 CRC 校验通过时
+// 返回 true 并填充 msg（供上层按 msgid 分发），否则返回 false。
+// 状态机流程（status 跨调用保存进度）：
+//   状态0：等待帧头 0xFE；
+//   状态1：读第 2 字节 = 载荷长度，推算整包长 = len + 8（6 帧头 + 2 CRC）；
+//   状态2：继续接收直到收满整包，然后计算 CRC 并比对：
+//          一致 → 填充 msg 返回 true；不一致 → 整包静默丢弃，回到状态0重找帧头。
+// 注意：本实现不做"半包纠错/重同步"（官方库会在 CRC 失败后尝试从包内再找帧头）；
+//       chan 参数保留以兼容官方 API，本实现只有一条通道。
 static inline bool mavlink_parse_char(uint8_t chan, uint8_t c, mavlink_message_t *msg, mavlink_status_t *status) {
-	(void)chan;
-	// Simplified MAVLink v1 parser
+	(void)chan; // 通道号未使用
 	if (status->parse_state == 0) {
 		if (c == 0xFE) {
 			status->buffer[0] = c;
@@ -236,7 +252,31 @@ static inline bool mavlink_parse_char(uint8_t chan, uint8_t c, mavlink_message_t
 }
 
 // ============================================================================
-// Message pack functions
+// 消息打包函数（pack）—— 把字段写入 mavlink_message_t（只填载荷，不序列化）
+//
+// 所有 pack 函数的共同约定：
+//   1) 写入 msgid/sysid/compid 到消息头，msg->len = 该消息载荷的固定字节数；
+//   2) 载荷按 MAVLink 规范"字段重排"后的顺序排列（大字段在前、小字段在后），
+//      多字节字段一律小端 —— 代码里用 memcpy 直接拷贝原生内存（ESP32 为小端）；
+//   3) 只填 payload，不填 seq（本实现未递增）也不算 CRC，序列化交给
+//      mavlink_msg_to_send_buffer()；
+//   4) 个别函数会先 memset 清零载荷（如 heartbeat/autopilot_version），其余只写已用字段。
+//
+// 各消息载荷布局（字段顺序必须与下方 decode 保持一致，否则解出的值错位）：
+//   heartbeat(9)             type|autopilot|base_mode|custom_mode|system_status|mavlink_version
+//   extended_sys_state(2)    vtol_state|landed_state
+//   attitude_quaternion(32)  time_ms|q0..q3|rollspeed|pitchspeed|yawspeed（全 float）
+//   rc_channels_raw(22)      time_ms|port|chan1..8(u16)|rssi
+//   actuator_control_target(41) time_ms|group|controls[8](float)
+//   scaled_imu(24)           time_ms|xacc|yacc|zacc|xgyro|ygyro|zgyro|xmag|ymag|zmag|temp（int16）
+//                            ⚠ msgid 硬编码 26，与 ACTUATOR_CONTROL_TARGET 冲突
+//   param_value(25)          param_value(float)|param_type|param_count|param_index|param_id[16]
+//   mission_count(5)         target_sys|target_comp|count(u16)|mission_type
+//   serial_control(79)       device|flags|timeout(u16)|baudrate(u32)|count|data[70]
+//   log_data(90)             id(u16)|ofs(u32)|count|data[90]
+//   autopilot_version(60)    capabilities(u64)|flight_sw|middleware_sw|os_sw|board_version|
+//                            flight_custom|middleware_custom|os_custom|vendor_id|product_id|uid
+//   command_ack(9)           command(u16)|result|progress|result_param2(i32)|target_sys
 // ============================================================================
 
 static inline void mavlink_msg_heartbeat_pack(uint8_t sysid, uint8_t compid, mavlink_message_t *msg,
@@ -436,20 +476,32 @@ static inline void mavlink_msg_command_ack_pack(uint8_t sysid, uint8_t compid, m
 }
 
 // ============================================================================
-// Decode functions
+// 消息解码函数（decode）—— 从 msg->payload 按固定偏移读出字段填入结构体
+//
+// 共同约定：
+//   1) 每种下行消息配一个 XXX_t 结构体 + 一个 mavlink_msg_XXX_decode()；
+//   2) 字段顺序/字节序与 pack 完全一致（小端，memcpy 直接按内存偏移读）；
+//   3) ⚠ 本实现不校验 msg->len，载荷不足时会越界读（依赖 CRC 先过滤坏包）；
+//   4) 解码后由 mavlink.cpp 的 handleMavlink() 按 msgid 分发处理。
+//
+// 两个易踩的偏移坑（都是官方"字段重排"导致，并非按声明顺序排列）：
+//   - param_set：target_system 在载荷末尾偏移 21，而不是开头；
+//   - manual_control：x/y/z/r 各 int16（-1000~1000），buttons 在偏移 8，
+//     target 在载荷末尾偏移 10。
 // ============================================================================
 
-typedef struct { uint8_t target_system; uint16_t param_index; char param_id[16]; } mavlink_param_request_read_t;
-typedef struct { uint8_t target_system; } mavlink_param_request_list_t;
-typedef struct { uint8_t target_system; float param_value; uint8_t param_type; char param_id[16]; } mavlink_param_set_t;
-typedef struct { uint8_t target_system; uint8_t target_component; } mavlink_mission_request_list_t;
-typedef struct { uint8_t target_system; uint16_t count; uint8_t mission_type; } mavlink_mission_count_t;
-typedef struct { uint8_t target_system; uint8_t device; uint16_t flags; uint16_t timeout; uint32_t baudrate; uint8_t count; uint8_t data[70]; } mavlink_serial_control_t;
-typedef struct { uint8_t target_system; uint8_t target_component; uint8_t type_mask; float q[4]; float body_roll_rate; float body_pitch_rate; float body_yaw_rate; float thrust; } mavlink_set_attitude_target_t;
-typedef struct { uint8_t target_system; uint8_t target_component; uint8_t group_mlx; float controls[8]; } mavlink_set_actuator_control_target_t;
-typedef struct { uint16_t id; uint32_t ofs; uint16_t count; } mavlink_log_request_data_t;
-typedef struct { uint8_t target_system; uint16_t command; float param1; float param2; float param3; float param4; float param5; float param6; float param7; } mavlink_command_long_t;
-typedef struct { int16_t x, y, z, r; uint16_t buttons; int16_t target; } mavlink_manual_control_t;
+// ---- 各下行消息的解码目标结构体 ----
+typedef struct { uint8_t target_system; uint16_t param_index; char param_id[16]; } mavlink_param_request_read_t;          // 读单个参数：目标系统/参数下标/参数名
+typedef struct { uint8_t target_system; } mavlink_param_request_list_t;                                                   // 请求列出全部参数
+typedef struct { uint8_t target_system; float param_value; uint8_t param_type; char param_id[16]; } mavlink_param_set_t;  // 设置参数：目标/新值/类型/参数名
+typedef struct { uint8_t target_system; uint8_t target_component; } mavlink_mission_request_list_t;                       // 请求任务列表
+typedef struct { uint8_t target_system; uint16_t count; uint8_t mission_type; } mavlink_mission_count_t;                  // 任务总数（本机回包用）
+typedef struct { uint8_t target_system; uint8_t device; uint16_t flags; uint16_t timeout; uint32_t baudrate; uint8_t count; uint8_t data[70]; } mavlink_serial_control_t; // 串口控制：承载控制台文本/命令
+typedef struct { uint8_t target_system; uint8_t target_component; uint8_t type_mask; float q[4]; float body_roll_rate; float body_pitch_rate; float body_yaw_rate; float thrust; } mavlink_set_attitude_target_t; // 目标姿态四元数/角速率/推力
+typedef struct { uint8_t target_system; uint8_t target_component; uint8_t group_mlx; float controls[8]; } mavlink_set_actuator_control_target_t;  // 目标执行器控制量（8 通道）
+typedef struct { uint16_t id; uint32_t ofs; uint16_t count; } mavlink_log_request_data_t;                                 // 请求日志：日志ID/偏移/字节数
+typedef struct { uint8_t target_system; uint16_t command; float param1; float param2; float param3; float param4; float param5; float param6; float param7; } mavlink_command_long_t; // 通用长命令：命令号 + 7 个参数
+typedef struct { int16_t x, y, z, r; uint16_t buttons; int16_t target; } mavlink_manual_control_t;                        // 手动控制：x/y/z/r ∈ [-1000,1000]，buttons 按位，target 系统号
 
 static inline void mavlink_msg_param_request_list_decode(const mavlink_message_t *msg, mavlink_param_request_list_t *m) {
 	m->target_system = msg->payload[0];

@@ -28,8 +28,12 @@
 //
 // 边界情况与潜在风险:
 //   - 控制链各环节都用 invalid() 做"未激活"判断；若上游忘了 invalidate，会带着旧目标飞行。
-//   - controlTorque 在未解锁时清零电机、在推力低于怠速时四路统一给 motThrMin，
-//     这两个分支会覆盖 motors[]，测试电机(mfr/mfl/...)时若已解锁会被打断。
+//   - mode == AUTO 时 interpretControls() 直接返回，模式通道**不会**覆盖 AUTO；
+//     这是失控保护能正常下降的前提（见 interpretControls 注释）。退出 AUTO 只能靠
+//     autoFailsafe()（杆量变化）或网页遥控按钮。
+//   - controlTorque 的怠速闩锁 idleLatch：解锁但未推油时电机保持 0，推过油后才允许
+//     收油到怠速；上锁即复位。测试电机(mfr/mfl/...)依赖 controlPaused 独占 PWM，
+//     与本函数不冲突，但已解锁时不要测试（姿态会失控）。
 //   - desaturate 只做等比缩放，可能把总推力一并压低（大机动时会掉高度），属取舍。
 //   - 电机下标顺序（FL/FR/RL/RR）与混控符号必须与机架转向一致，接错会导致翻转。
 // ============================================================================
@@ -57,6 +61,15 @@ static void desaturate(float& a, float& b, float& c, float& d);
 #define YAWRATE_D 0.01
 #define YAWRATE_I_LIM 0.3
 
+// 角速率环积分限幅随推力缩放（2026-10-29）：
+// 原来 roll/pitch 的积分输出限幅固定 0.3，而 20% 油门对应的总推力只有 0.226 ——
+// 积分单独一项就能把差动顶到满量程。起飞瞬间机体还在地面/低速跟不动，误差迟迟
+// 不收敛 → 积分涨满 → 带着满差动离地 → 单侧翘起翻机（RAW 模式无环路所以不翻）。
+// 改成"积分输出 ≤ 当前推力的 25%"，低推力下积分最多只能产生 1/4 推力的差动，
+// 抬不起任何一侧；推力升高后限幅自动放大，不影响飞行中的配平能力。
+#define RATE_I_LIM_RATIO 0.25f
+#define RATE_I_LIM_MAX   0.15f
+
 // ============== 姿态环 PID（外环，误差单位 rad）==============
 #define ROLL_P 6
 #define ROLL_I 0
@@ -79,6 +92,11 @@ static void desaturate(float& a, float& b, float& c, float& d);
 float motThrMin = 0.10f; // 怠速推力下限（电机不停转，保证可控）
 float motThrMax = 0.9f;  // 推力上限（留 10% 余量给姿态控制）
 
+// 三轴力矩相对平均推力的最大比例（见 controlTorque 的"低推力差动限幅"）。
+// 0.8 → 最低一路仍保有 20% 推力，绝不出现"一路被钳到 0、整机只剩单侧推力"。
+// 调小 = 更平顺但低油门响应更软；调大 = 响应快但地面容易单侧翘起。
+#define DIFF_LIMIT_RATIO 0.8f
+
 // 飞行模式常量：RAW 直通力矩，ACRO 角速率，STAB 自稳，ALTHOLD 近似定高，AUTO 自动/失控下降
 const int RAW = 0, ACRO = 1, STAB = 2, ALTHOLD = 3, AUTO = 4;
 int mode = STAB;                        // 当前飞行模式
@@ -88,7 +106,9 @@ int flightModes[] = {STAB, STAB, STAB}; // 模式通道三档对应的模式（�
 // PID 实例：角速率环（带 D 项低通）+ 姿态环
 PID rollRatePID(ROLLRATE_P, ROLLRATE_I, ROLLRATE_D, ROLLRATE_I_LIM, RATES_D_LPF_ALPHA);
 PID pitchRatePID(PITCHRATE_P, PITCHRATE_I, PITCHRATE_D, PITCHRATE_I_LIM, RATES_D_LPF_ALPHA);
-PID yawRatePID(YAWRATE_P, YAWRATE_I, YAWRATE_D);
+// 【2026-10-22 修正】原先漏传 windup（默认 0），integral 输出被 clamp 成 ±0，
+//   导致 YAWRATE_I 完全失效、YAWRATE_I_LIM 定义后从未被引用；同步补上 D 项低通。
+PID yawRatePID(YAWRATE_P, YAWRATE_I, YAWRATE_D, YAWRATE_I_LIM, RATES_D_LPF_ALPHA);
 PID rollPID(ROLL_P, ROLL_I, ROLL_D, ROLL_I_LIM);
 PID pitchPID(PITCH_P, PITCH_I, PITCH_D, PITCH_I_LIM);
 PID yawPID(YAW_P, 0, 0);
@@ -126,11 +146,39 @@ void control() {
 }
 
 void interpretControls() {
-	if (controlMode < 0.25) mode = flightModes[0];
-	else if (controlMode <= 0.75) mode = flightModes[1];
-	else if (controlMode > 0.75) mode = flightModes[2];
+	// 模式通道 → 飞行模式。
+	// 【关键】AUTO 由失控保护（descend）接管，此处**不得覆盖**。
+	// 旧版无条件执行三档映射，导致下一周期 mode 立刻被模式通道改回 STAB，
+	// descend() 的 `if (mode != AUTO)` 于是每帧都成立：PID 被反复 reset、
+	// thrustTarget 被反复重新钳到 ALTHOLD_HOVER_THRUST(0.7)，再减去 dt/descendTime
+	// 又被钳回去 —— 推力永远停在 0.7，失控保护变成了"永久悬停"，飞机根本降不下来。
+	// 退出 AUTO 的唯一途径是 autoFailsafe()（杆量变化 → 人工接管）或网页遥控按钮。
+	if (mode != AUTO) {
+		if (controlMode < 0.25) mode = flightModes[0];
+		else if (controlMode <= 0.75) mode = flightModes[1];
+		else if (controlMode > 0.75) mode = flightModes[2];
+	}
 
 	if (mode == AUTO) return;
+
+	// 【2026-10-29 新增 · 解锁边沿复位全部 PID】
+	// 姿态环/角速率环在"未解锁"和"推力 < motThrMin"时都是直接 return（见
+	// controlAttitude/controlRates），积分项**不会**被清零。于是上一次解锁周期里
+	// 在地面被钳住、长时间大误差累积出来的积分会原样留到下一次起飞：
+	// 重新推油门的第一帧就带着满量程差动输出，表现就是"一推油单侧翘起 → 翻"。
+	// 这里在上锁/解锁发生切换的那一帧统一复位，保证每次起飞都从干净状态开始。
+	// （armed 也可能被网页遥控 / failsafe / CLI 改写，所以用静态比较而非只看手势。）
+	static bool lastArmedState = false;
+	if (armed != lastArmedState) {
+		rollPID.reset();
+		pitchPID.reset();
+		yawPID.reset();
+		rollRatePID.reset();
+		pitchRatePID.reset();
+		yawRatePID.reset();
+		ratesTarget = Vector(0, 0, 0);
+		lastArmedState = armed;
+	}
 
 #if WEB_RC_ENABLED
 	if (!isUsingWebRC()) {
@@ -139,7 +187,7 @@ void interpretControls() {
 		if (controlThrottle < 0.05 && controlYaw > 0.95) {
 			if (!imuOK) {
 				if (!armWarnNotified) {
-					print("IMU故障，禁止解锁！\n");
+					printNonBlocking("IMU故障，禁止解锁！\n");
 #if WEB_RC_ENABLED
 					setWebRCWarn("IMU故障 禁止解锁");
 #endif
@@ -147,7 +195,7 @@ void interpretControls() {
 				}
 			} else if (batteryVoltage > VBAT_ABSENT_THRESHOLD && batteryVoltage < VBAT_WARN_THRESHOLD) {
 				if (!armWarnNotified) {
-					print("电量低(%.2fV)，禁止解锁\n", batteryVoltage);
+					printNonBlocking("电量低(%.2fV)，禁止解锁\n", batteryVoltage);
 #if WEB_RC_ENABLED
 					char warnBuf[64];
 					snprintf(warnBuf, sizeof(warnBuf), "电量低(%.2fV) 禁止解锁", batteryVoltage);
@@ -218,7 +266,7 @@ void controlAltitude() {
 	// 之后由 I 项继续在线学习
 	if (invalid(hoverThrustEst)) {
 		hoverThrustEst = mapf(controlThrottle, 0.05f, 1.0f, motThrMin, motThrMax);
-		print("ALTHOLD: 进入定高，初始悬停推力 %.2f\n", hoverThrustEst);
+		printNonBlocking("ALTHOLD: 进入定高，初始悬停推力 %.2f\n", hoverThrustEst);
 	}
 
 	// 油门中位死区内 = 保持（目标速度 0）；死区外线性映射为升降速率指令
@@ -245,9 +293,12 @@ void controlAltitude() {
 void controlAttitude() {
 	if (!armed || attitudeTarget.invalid() || thrustTarget < motThrMin) return;
 	const Vector up(0, 0, 1);
-	Vector upActual = Quaternion::rotateVector(up, attitude);        // 当前机体 Z 轴在世界系的方向
-	Vector upTarget = Quaternion::rotateVector(up, attitudeTarget);  // 目标机体 Z 轴方向
-	Vector error = Vector::rotationVectorBetween(upTarget, upActual); // 姿态误差旋转矢量（rad）
+	// rotateVector(v,q) = q⁻¹·v·q = 世界系→机体系（见 quaternion.h 注释）。
+	// 所以 upActual/upTarget 都是"世界 up 轴在（目标）机体系下的表示"，
+	// 两者的差值旋转矢量天然落在机体系，正好对应 ratesTarget 的坐标系。
+	Vector upActual = Quaternion::rotateVector(up, attitude);        // 世界 up 在实测机体系下
+	Vector upTarget = Quaternion::rotateVector(up, attitudeTarget);  // 世界 up 在目标机体系下
+	Vector error = Vector::rotationVectorBetween(upTarget, upActual); // 姿态误差旋转矢量（rad，机体系）
 	ratesTarget.x = rollPID.update(error.x) + ratesExtra.x;
 	ratesTarget.y = pitchPID.update(error.y) + ratesExtra.y;
 	// 偏航单独用角度差（wrapAngle 避免 ±π 跳变）
@@ -261,26 +312,91 @@ void controlAttitude() {
 // 跳过条件：未解锁 / 速率目标无效（RAW 模式）/ 推力低于怠速
 void controlRates() {
 	if (!armed || ratesTarget.invalid() || thrustTarget < motThrMin) return;
+	// 积分限幅随推力缩放（见 RATE_I_LIM_RATIO 处的说明）：低推力时积分顶不出
+	// 足以抬起/压低一侧机臂的差动，从根上消除"起飞瞬间被积分掀翻"。
+	float iLim = std::clamp(thrustTarget * RATE_I_LIM_RATIO, 0.0f, RATE_I_LIM_MAX);
+	rollRatePID.windup = iLim;
+	pitchRatePID.windup = iLim;
 	Vector error = ratesTarget - rates;
-	torqueTarget.x = rollRatePID.update(error.x);
-	torqueTarget.y = pitchRatePID.update(error.y);
-	torqueTarget.z = yawRatePID.update(error.z);
+	// 内环用 D-on-measurement：D 项只对实测角速率微分，ratesTarget 跳变（模式切换、
+	// 偏航杆量前馈）不再产生微分冲击；I 项仍按误差累积。
+	torqueTarget.x = rollRatePID.update(error.x, rates.x);
+	torqueTarget.y = pitchRatePID.update(error.y, rates.y);
+	torqueTarget.z = yawRatePID.update(error.z, rates.z);
 }
 
 // 控制分配：把（推力 + 力矩）混合成 4 路电机输出。
 // 混控矩阵基于 X 型四轴：对角两桨同向，相邻两桨反向；
 // 力矩正负号决定"哪个电机加速/减速"从而产生对应方向的力矩。
-// 注意：未解锁时电机全 0；推力低于怠速时四路统一给 motThrMin（保持最小转速）。
+//
+// 怠速逻辑（idleLatch）：
+//   旧版只要 armed 且 thrustTarget < motThrMin，四路就统一钉在 motThrMin(10%)。
+//   解锁手势本身要求油门最低，于是"一解锁桨就转"——在地面上相当危险；
+//   而且 descend() 把推力递减到 0 的最后一秒也被这个分支顶住，桨停不下来。
+//   现在加一个"本次解锁周期内是否真的推过油"的闩锁：
+//     - 上锁 → 闩锁复位，电机强制为 0；
+//     - 解锁但还没推油 → 电机保持 0（桨不转，可以安全地拿着飞机）；
+//     - 推油越过 motThrMin → 闩锁置位，之后收油到底时保留怠速（保证空中可控）。
+//   注意：这同时让 motorsActive() 在"解锁未推油"时为 false，estimate.cpp 的
+//   landed 判据因此仍然成立（电机不转 + 加速度≈1g → landed）。
 void controlTorque() {
-	if (!torqueTarget.valid()) return;
+	if (!torqueTarget.valid()) {
+		memset(motors, 0, sizeof(motors)); // 防止无效控制量时沿用上一周期的不对称输出
+		return;
+	}
+
+	static bool idleLatch = false; // 本次解锁周期内是否曾经给过油（跨帧保持）
+
 	if (!armed) {
+		idleLatch = false;
 		memset(motors, 0, sizeof(motors));
 		return;
 	}
-	if (thrustTarget < motThrMin) {
+	if (thrustTarget >= motThrMin) idleLatch = true;
+
+	if (!idleLatch) { // 解锁但油门在最低位：保持停转，不做怠速
+		memset(motors, 0, sizeof(motors));
+		return;
+	}
+	if (thrustTarget < motThrMin) { // 已起飞后收油到底：保持最小转速（空中不能停桨）
 		for (int i = 0; i < 4; i++) motors[i] = motThrMin;
 		return;
 	}
+	// 【2026-10-29 新增 · 低推力差动限幅】
+	// 地面低油门（远低于悬停推力）时，机体被地面"粘住"不跟随指令，姿态环/角速率环
+	// 的误差迟迟不收敛 → 积分把差动推到满量程 → desaturate + clamp 把某一路钉在 0。
+	// 一旦有一路完全停转，整机就只剩单侧推力：只要出现一点升力趋势，机体立刻单侧
+	// 翘起→翻，而且积分还一直顶在那儿，表现为"推到 20% 就翘翻"。
+	// 把三轴力矩各自限制在平均推力的 80% 以内，四路里最低那一路也保有 20% 推力，
+	// 绝不出现"一路 0"的极端分配。
+	// 影响面：悬停推力≈0.5 时上限 0.4，远大于正常机动的需求（内环 P=0.06，
+	// 5°/s 误差才 0.0003 量级），只有低油门大误差时才会咬到，不改变飞行手感。
+	float diffLimit = thrustTarget * DIFF_LIMIT_RATIO;
+	torqueTarget.x = std::clamp(torqueTarget.x, -diffLimit, diffLimit);
+	torqueTarget.y = std::clamp(torqueTarget.y, -diffLimit, diffLimit);
+	torqueTarget.z = std::clamp(torqueTarget.z, -diffLimit, diffLimit);
+
+	// 条件积分（抗饱和）：本帧某个轴已经被限幅压住 → 下一帧冻结该轴的积分累加。
+	// 配合 controlRates() 里随推力缩放的积分限幅，彻底断掉"机体跟不动 → 积分涨满 →
+	// 带着满差动离地 → 单侧翘起翻机"这条正反馈链。
+	rollRatePID.freezeIntegral  = std::fabs(torqueTarget.x) >= diffLimit - 1e-6f;
+	pitchRatePID.freezeIntegral = std::fabs(torqueTarget.y) >= diffLimit - 1e-6f;
+	yawRatePID.freezeIntegral   = std::fabs(torqueTarget.z) >= diffLimit - 1e-6f;
+
+	// 混控矩阵（X 型，对角两桨同向，相邻反向）
+	// 【2026-10-29 台架实测修正 · 横滚符号（第二次，以此为准）】
+	//   本机实测机体系为右手系 x 前 / y 左 / z 上，证据（拆桨手摆 + trace）：
+	//     静止   acc(0, 0, ~9.8)  rpy(0,0,0)
+	//     右倾   acc.y = +3.4    roll = +20°     → +Y 朝左、+Z 朝上
+	//     机头下压 acc.x = -4.5   pitch = +27°    → +X 朝机头（IMU 安装正确）
+	//   在该坐标系下"绕 +x 正向旋转"= 右倾（右侧下沉），所以机体右倾时
+	//   controlAttitude() 算出的 error.x < 0。2026-10-18 的写法
+	//   （前右 = T + tx）会把右侧推力**减小**，等于越纠越右倾：
+	//   台架 20% 油门右倾 20° 实测 left=0.475/0.246、right=0.000/0.167，
+	//   差动被拉到一路钳 0 —— 这正是"推到 20% 就翘起来翻掉 + 一直右偏"的成因。
+	//   现在把 tx 整体取反：tx > 0 → 右侧两路推力增加 → 抬右，与"绕 +x 负向"对齐。
+	//   俯仰（ty）/ 偏航（tz）经同一组台架数据验证方向正确，未改动：
+	//     机头下压时 front=0.305+0.399 > rear=0.184+0.000（前桨抬机头）✓
 	motors[MOTOR_FRONT_LEFT]  = thrustTarget + torqueTarget.x - torqueTarget.y + torqueTarget.z;
 	motors[MOTOR_FRONT_RIGHT] = thrustTarget - torqueTarget.x - torqueTarget.y - torqueTarget.z;
 	motors[MOTOR_REAR_LEFT]   = thrustTarget + torqueTarget.x + torqueTarget.y - torqueTarget.z;
@@ -336,7 +452,7 @@ void interpretWebRC() {
 
 	static bool lastArmedState = false;
 	if (armed != lastArmedState) {
-		print(armed ? "Web RC: 已解锁\n" : "Web RC: 已上锁\n");
+		printNonBlocking(armed ? "Web RC: 已解锁\n" : "Web RC: 已上锁\n");
 		lastArmedState = armed;
 	}
 
@@ -363,7 +479,7 @@ void interpretWebRC() {
 
 	static int lastMode = STAB;
 	if (mode != lastMode) {
-		print("Web RC: 模式切换到 %s\n", getModeName());
+		printNonBlocking("Web RC: 模式切换到 %s\n", getModeName());
 		lastMode = mode;
 	}
 }

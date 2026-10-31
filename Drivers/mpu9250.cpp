@@ -19,14 +19,15 @@
 //
 // 重要参数:
 //   gyroFSR/accelFSR 取 mpu9250.h 中的 MPU9250_*_FSR_* 宏；
-//   SMPLRT_DIV=7 → 125Hz 采样；CONFIG=0x06 → DLPF 约 21Hz 带宽。
+//   SMPLRT_DIV=0 → 1kHz 输出；CONFIG=MPU9250_DLPF_41HZ → 陀螺 41Hz/5.9ms；
+//   ACCEL_CONFIG_2=MPU9250_ADLPF_41HZ → 加速度 41Hz/11.9ms。
 //
 // 边界情况与潜在风险:
 //   - 灵敏度常数必须与 configure 时写入的 FSR 一致，否则换算出的物理量整体偏大/偏小。
 //   - 加速度数据在 buffer[0..5]、陀螺在 buffer[8..13]（buffer[6..7] 是温度），
 //     下标写错会读到温度或错位（注释中已标出历史坑点）。
-//   - mpu9250_set_rotation() 目前是空实现（只打日志），安装旋转未真正生效；
-//     实际生效的是 imu.cpp 里基于参数 imuRotation 的旋转（见 imu.cpp 风险说明）。
+//   - 安装旋转不在本层处理：由 imu.cpp 依据参数 IMU_ROT_* 施加（曾经的
+//     mpu9250_set_rotation() 是只打日志的空壳，已删除以免误导）。
 //   - 单寄存器读写每次都是一次 SPI 传输，频繁调用开销较大；读取数据请用突发接口。
 //   - 若 SPI 初始化/挂载设备失败只打印错误不返回状态，调用方无法直接感知。
 // ============================================================================
@@ -185,31 +186,55 @@ void mpu9250_read_data(Vector *gyro, Vector *acc) {
     gyro->z = gz / 32.8f * M_PI / 180.0f;
 }
 
-// 配置 MPU9250 的工作参数：采样率、量程、低通滤波，并唤醒设备、校验 WHO_AM_I
+// 配置 MPU9250 的工作参数：唤醒/时钟、采样率、量程、陀螺与加速度 DLPF
 // 参数 gyroFSR:  陀螺仪满量程选择（见头文件 MPU9250_GYRO_FSR_*）
 // 参数 accelFSR: 加速度计满量程选择（见头文件 MPU9250_ACCEL_FSR_*）
+//
+// 配置目标（与 1kHz 控制环匹配）：
+//   SMPLRT_DIV = 0        -> 传感器输出率 1kHz（DLPF 开启时内部即 1kHz，不再分频）
+//   陀螺  DLPF_CFG = 3    -> 带宽 41Hz，群延迟 5.9ms
+//   加计  A_DLPF_CFG = 3  -> 采样 41Hz(3dB 27Hz)，群延迟 11.9ms
+//
+// 修改前的错误配置（务必不要改回去）：
+//   SMPLRT_DIV = 7 -> 输出率只有 125Hz，控制环 1kHz 读到的是同一帧的 8 次重复；
+//   CONFIG = 0x06  -> 陀螺 DLPF 5Hz / 延迟 33.48ms（注释里写的"约21Hz"在数据手册中不存在），
+//                     33ms 的相位延迟相当于姿态环滞后 33 个控制周期，P=6 的外环必然振荡发散；
+//   ACCEL_CONFIG_2 从未写入 -> 保持寄存器默认 0，即加速度计跑在 460Hz/6ms，
+//                     电机振动几乎不滤波就进了积分，注释里"约21Hz 带宽"同样是错的。
+//
+// 写入顺序：先唤醒并选好时钟，再写各配置寄存器。芯片复位后处于 SLEEP 状态，
+//   虽然睡眠下寄存器仍可写，但按数据手册推荐顺序（PWR_MGMT_1 先行）更稳妥。
 void mpu9250_configure(int gyroFSR, int accelFSR) {
-    // 配置采样率分频：内部 1kHz，采样率 = 1kHz / (SMPLRT_DIV + 1)
-    mpu9250_write_reg(MPU_REG_SMPLRT_DIV, 7); // 1kHz / (1+7) = 125Hz
-    
-    // 配置陀螺仪满量程范围（写入 GYRO_CONFIG 低 2 位）
+    // 电源管理 1：退出睡眠 + 选择 X 轴陀螺 PLL 作为时钟源（比内部 RC 振荡器稳定得多）
+    mpu9250_write_reg(MPU_REG_PWR_MGMT_1, 0x01);
+    vTaskDelay(pdMS_TO_TICKS(10)); // 等 PLL 锁定后再写配置
+
+    // 电源管理 2：0x00 = 加速度计与陀螺仪三轴全部使能（复位默认值，此处显式写出以防被改过）
+    mpu9250_write_reg(MPU_REG_PWR_MGMT_2, 0x00);
+
+    // 采样率分频：DLPF 开启时输出率 = 1kHz / (1 + SMPLRT_DIV)，取 0 即 1kHz，与控制环同频
+    mpu9250_write_reg(MPU_REG_SMPLRT_DIV, 0x00);
+
+    // 陀螺仪 DLPF：41Hz 带宽 / 5.9ms 延迟。小四轴没有软件陷波，靠这一级压电机噪声已足够，
+    // 且延迟远小于 125Hz 级别的环路周期，不会给姿态环引入明显相位滞后。
+    mpu9250_write_reg(MPU_REG_CONFIG, MPU9250_DLPF_41HZ);
+
+    // 配置陀螺仪满量程范围（写入 GYRO_CONFIG bits[4:3]，bits[1:0] FCHOICE_B=00 表示 DLPF 开启）
     // FSR = +/- 250: 0x00, +/- 500: 0x08, +/- 1000: 0x10, +/- 2000: 0x18
     mpu9250_write_reg(MPU_REG_GYRO_CONFIG, gyroFSR);
-    
-    // 配置加速度计满量程范围（写入 ACCEL_CONFIG 低 2 位）
+
+    // 配置加速度计满量程范围（写入 ACCEL_CONFIG bits[4:3]）
     // FSR = +/- 2g: 0x00, +/- 4g: 0x08, +/- 8g: 0x10, +/- 16g: 0x18
     mpu9250_write_reg(MPU_REG_ACCEL_CONFIG, accelFSR);
-    
-    // 配置 DLPF（数字低通滤波器）：设置带宽/截止频率，抑制高频噪声
-    // DLPF_CFG = 0x06 对应约 21Hz 带宽（配合 125Hz 采样率）
-    mpu9250_write_reg(MPU_REG_CONFIG, 0x06);
-    
-    // 电源管理 1：选择时钟源（0x01 = 使用 X 轴陀螺仪 PLL 作为时钟）并退出睡眠模式
-    mpu9250_write_reg(MPU_REG_PWR_MGMT_1, 0x01);
-    
-    // 等待寄存器配置与时钟稳定（PLL 锁定需要一点时间）
+
+    // 加速度计 DLPF：bit3 accel_fchoice_b = 0（DLPF 开启），bits[2:0] = A_DLPF_CFG
+    // 取 41Hz：加速度只用于极慢的姿态修正(accWeight=0.003)、落地判据与 velZ 积分，
+    // 这三者都对延迟不敏感、对振动噪声非常敏感，故与陀螺取同一带宽、优先压噪。
+    mpu9250_write_reg(MPU_REG_ACCEL_CONFIG_2, MPU9250_ADLPF_41HZ);
+
+    // 等待滤波器与内部状态稳定
     vTaskDelay(pdMS_TO_TICKS(100));
-    
+
     // 读取 WHO_AM_I 寄存器校验芯片身份
     uint8_t whoami = mpu9250_read_reg(MPU_REG_WHO_AM_I);
     // 0x71/0x73 = MPU9250/MPU9255，0x70 = MPU6500（三者加速度计/陀螺仪寄存器兼容）
@@ -221,20 +246,9 @@ void mpu9250_configure(int gyroFSR, int accelFSR) {
     }
 
     // 诊断：回读刚写入的配置寄存器，验证 SPI 读写链路是否真正生效
-    // 链路正常时应为 CONFIG=0x06  GYRO=0x10  ACCEL=0x18  PWR=0x01
-    ESP_LOGI(TAG, "reg readback: CONFIG=0x%02X GYRO=0x%02X ACCEL=0x%02X PWR=0x%02X",
-             mpu9250_read_reg(MPU_REG_CONFIG), mpu9250_read_reg(MPU_REG_GYRO_CONFIG),
-             mpu9250_read_reg(MPU_REG_ACCEL_CONFIG), mpu9250_read_reg(MPU_REG_PWR_MGMT_1));
-}
-
-// 设置 IMU 的安装旋转（板卡与机身坐标系之间的方向偏置）
-// 参数 rot: 描述"传感器坐标系 -> 机体坐标系"的四元数，用于把读取到的
-//           原始 accel/gyro 旋转到飞控本体坐标系后再做姿态解算
-// 说明：当前为占位实现（placeholder），仅打印日志，尚未真正保存 rot，
-//       也未在 mpu9250_read_data 中应用该旋转。如需生效，应在这里把 rot
-//       存入静态/全局变量，并在解析完 ax/ay/az、gx/gy/gz 之后用该四元数
-//       对加速度/角速度做旋转变换（v_body = rot * v_sensor * rot^-1）。
-void mpu9250_set_rotation(Quaternion rot) {
-    // TODO: 保存 rot 并在 read_data 中应用旋转（实际实现取决于你的需求）
-    ESP_LOGI(TAG, "MPU9250 rotation set");
+    // 链路正常时应为 SMPLRT_DIV=0x00 CONFIG=0x03 GYRO=0x10 ACCEL=0x18 ACCEL2=0x03 PWR=0x01
+    ESP_LOGI(TAG, "reg readback: DIV=0x%02X CONFIG=0x%02X GYRO=0x%02X ACCEL=0x%02X ACCEL2=0x%02X PWR=0x%02X",
+             mpu9250_read_reg(MPU_REG_SMPLRT_DIV), mpu9250_read_reg(MPU_REG_CONFIG),
+             mpu9250_read_reg(MPU_REG_GYRO_CONFIG), mpu9250_read_reg(MPU_REG_ACCEL_CONFIG),
+             mpu9250_read_reg(MPU_REG_ACCEL_CONFIG_2), mpu9250_read_reg(MPU_REG_PWR_MGMT_1));
 }

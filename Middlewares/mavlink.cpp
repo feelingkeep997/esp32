@@ -222,6 +222,8 @@ void handleMavlink(const mavlink_message_t *msg) {
 		mavlink_set_attitude_target_t m;
 		mavlink_msg_set_attitude_target_decode(msg, &m);
 		if (m.target_system && m.target_system != mavlinkSysId) return;
+		// 目标块被控制任务整周期消费，写入须持 targetMutex（多任务架构，见 main.cpp）
+		if (xSemaphoreTake(targetMutex, pdMS_TO_TICKS(10)) != pdTRUE) return;
 		ratesTarget.x = m.body_roll_rate;
 		ratesTarget.y = -m.body_pitch_rate;
 		ratesTarget.z = -m.body_yaw_rate;
@@ -233,13 +235,13 @@ void handleMavlink(const mavlink_message_t *msg) {
 		ratesExtra = Vector(0, 0, 0);
 		if (m.type_mask & ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE) attitudeTarget.invalidate();
 		armed = m.thrust > 0;
+		xSemaphoreGive(targetMutex);
 	}
 
 	if (msg->msgid == MAVLINK_MSG_ID_COMMAND_LONG) {
 		mavlink_command_long_t m;
 		mavlink_msg_command_long_decode(msg, &m);
 		if (m.target_system && m.target_system != mavlinkSysId) return;
-		mavlink_message_t response;
 		bool accepted = false;
 
 		if (m.command == MAV_CMD_COMPONENT_ARM_DISARM) {

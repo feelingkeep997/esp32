@@ -7,6 +7,7 @@ idf_component_register(
         "safety.cpp"
         "led.cpp"
         "parameters.cpp"
+        "freertos_demo.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         Middlewares

@@ -1,4 +1,4 @@
-# CF-Drone - ESP-IDF Flight Controller
+# hhh-flight - ESP-IDF Flight Controller
 
 基于 ESP32 的穿越机飞控固件，使用 ESP-IDF 开发。
 
@@ -7,7 +7,7 @@
 采用 Keil 风格的分层目录（构建系统仍为 ESP-IDF / CMake，各层通过 `EXTRA_COMPONENT_DIRS` 注册为组件）：
 
 ```
-CF-Drone-main/
+hhh-flight/
 ├── User/                       # 入口层：app_main() 与主循环
 │   └── main.cpp
 ├── application/                # 应用层：飞行控制逻辑
@@ -66,15 +66,24 @@ User  →  application  →  Drivers  →  Bsp  →  Middlewares
 ## 主要功能
 
 ### 飞行模式
-- RAW - 手动模式（无辅助）
-- ACRO - 自稳模式
-- STAB - 定高模式
-- ALTHOLD - 自动定高（无气压计近似）
+
+模式常量定义在 `application/control.cpp`（`RAW=0, ACRO=1, STAB=2, ALTHOLD=3, AUTO=4`），默认 `STAB`。
+
+| 模式 | 杆量含义 | 走哪几个环 |
+|---|---|---|
+| RAW | 直接给**力矩**（杆量 ×0.1），完全无辅助 | 都跳过，仅混控 |
+| ACRO | 给**角速率**目标，姿态不自动回平（纯手动/特技） | 角速率环 |
+| STAB | 给**姿态角**目标，松杆自动回平并锁头（默认模式） | 姿态环 + 角速率环 |
+| ALTHOLD | 同 STAB，但油门杆变成**升降速率**指令，中位死区内松杆悬停 | 姿态环 + 角速率环 + 定高环 |
+| AUTO | 仅供失控保护 `descend()` 与 MAVLink `SET_ATTITUDE_TARGET` 使用，遥控杆量不生效 | 由调用方决定 |
+
+> ⚠️ 本节旧版把 ACRO 写成"自稳"、STAB 写成"定高"，与代码相反，已按上表改正。
 
 ### 传感器
-- MPU9250 IMU（陀螺仪 + 加速度计）
-- SBUS/CRSF 遥控接收
-- 电池电压监测
+- MPU9250 / MPU6500 IMU（陀螺仪 + 加速度计，SPI；无磁力计）
+- SBUS 遥控接收（CRSF 尚未实现，`setupRC()` 会强制回退到 SBUS 并告警）
+- 电池电压监测（ADC1，2:1 分压）
+- **无气压计 / 无 ToF**，定高为加速度计近似
 
 ### 通信
 - UART 命令行界面 (115200 baud)
@@ -101,7 +110,7 @@ source export.sh
 ### 编译项目
 
 ```bash
-cd CF-Drone-main
+cd hhh-flight
 
 # 对于 ESP32 (默认)
 idf.py set-target esp32

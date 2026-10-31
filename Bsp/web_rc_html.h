@@ -1,12 +1,8 @@
 // 网页遥控器客户端界面
 
-#ifndef PROGMEM
-#define PROGMEM
-#endif
-
 #if WEB_RC_ENABLED
 
-const char webRCIndexHtml[] PROGMEM = R"rawliteral(
+const char webRCIndexHtml[] = R"rawliteral(
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -114,9 +110,13 @@ body{font-family:'Roboto Mono',Arial,"Microsoft YaHei",sans-serif;background:#3c
 .button-icon{font-size:1.1rem;margin-bottom:4px}
 
 /*======== 调试控制台 ========*/
-.console-panel{background:rgba(10,10,10,.95);border-radius:12px;border:1px solid rgba(100,100,100,.4);padding:10px;flex-shrink:0;max-height:min(200px,35vh);display:flex;flex-direction:column;gap:6px}
-.console-output{flex:1;overflow-y:auto;font-family:'Courier New',monospace;font-size:0.7rem;color:#00ff88;min-height:80px;max-height:130px;word-break:break-all;-webkit-overflow-scrolling:touch}
-.console-output div{padding:1px 0;border-bottom:1px solid rgba(255,255,255,.03)}
+.console-panel{background:rgba(10,10,10,.95);border-radius:12px;border:1px solid rgba(100,100,100,.4);padding:10px;flex-shrink:0;max-height:65vh;display:flex;flex-direction:column;gap:6px}
+/* 输出区：允许触摸滚动（touch-action）、允许长按选中文字，高度加大便于手机查看/复制 */
+.console-output{flex:1;overflow-y:auto;font-family:'Courier New',monospace;font-size:0.7rem;color:#00ff88;min-height:140px;max-height:45vh;word-break:break-all;-webkit-overflow-scrolling:touch;touch-action:pan-y;-webkit-user-select:text;user-select:text;overscroll-behavior:contain}
+/* touch-action/user-select 都不继承：顶部 * 通配规则已把每行日志钉成 none，
+   触摸滚动判定 = 手指所在行 ∩ 最近滚动容器(本面板 pan-y)，行是 none 则整块滚不动；
+   必须对子元素显式放开，长按选择文字同理 */
+.console-output div{padding:1px 0;border-bottom:1px solid rgba(255,255,255,.03);touch-action:pan-y;-webkit-user-select:text;user-select:text}
 
 /*======== 动画 ========*/
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(67,97,238,.7)}70%{box-shadow:0 0 0 12px rgba(67,97,238,0)}100%{box-shadow:0 0 0 0 rgba(67,97,238,0)}}
@@ -229,6 +229,10 @@ body{font-family:'Roboto Mono',Arial,"Microsoft YaHei",sans-serif;background:#3c
       <input id="console-input" placeholder="输入命令 (ps/imu/rc/arm/disarm/help)..."
         style="flex:1;background:rgba(0,0,0,.6);border:1px solid rgba(100,100,100,.5);border-radius:6px;color:#0f8;padding:4px 8px;font-size:0.7rem;font-family:'Courier New',monospace;touch-action:auto">
       <button onclick="sendConsoleCmd()" style="background:#1a73e8;border:none;border-radius:6px;color:#fff;padding:4px 10px;font-size:0.7rem;cursor:pointer;touch-action:auto">发送</button>
+    </div>
+    <div style="display:flex;gap:6px;touch-action:auto">
+      <button onclick="copyConsole()" style="flex:1;background:#2e7d32;border:none;border-radius:6px;color:#fff;padding:5px 8px;font-size:0.7rem;cursor:pointer;touch-action:auto">复制全部输出</button>
+      <button onclick="downloadLog()" style="flex:1;background:#6a1b9a;border:none;border-radius:6px;color:#fff;padding:5px 8px;font-size:0.7rem;cursor:pointer;touch-action:auto">下载日志CSV</button>
     </div>
   </div>
   <!-- 版权页脚 -->
@@ -766,6 +770,37 @@ function fetchConsoleLogs() {
   }).finally(() => {
     consoleFetchInFlight = false;
   });
+}
+
+/* 复制控制台全部输出：优先用旧版 execCommand（http 下也能用），失败再退回 clipboard API */
+function copyConsole() {
+  const el = document.getElementById('console-output');
+  const text = (el.innerText || el.textContent || '').trim();
+  if (!text) { showToast('没有可复制的内容'); return; }
+  let ok = false;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '0';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  if (ok) { showToast('已复制 ' + text.length + ' 字符'); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(()=>showToast('已复制 ' + text.length + ' 字符'))
+      .catch(()=>showToast('复制失败：请长按输出区手动选择'));
+  } else {
+    showToast('复制失败：请长按输出区手动选择');
+  }
+}
+
+/* 打开黑匣子精简摘要页（最近 40 行 ≈ 0.4 秒，9 列紧凑格式，手机可直接截图看） */
+function downloadLog() {
+  window.open('/log.txt?n=40', '_blank');
 }
 
 function sendConsoleCmd() {

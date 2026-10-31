@@ -47,8 +47,8 @@
 #define BOARD_VBAT_ADC_PIN 2
 #define BOARD_RC_RX_PIN    9
 #define BOARD_RC_TX_PIN    -1
-#define BOARD_RC_PROTOCOL  1
-#define BOARD_RC_BAUD      420000
+#define BOARD_RC_PROTOCOL  0   // 0 = SBUS（rc.cpp 目前只实现了 SBUS）
+#define BOARD_RC_BAUD      420000 // 仅 CRSF 用；SBUS 固定 100000
 #define BOARD_RC_UART_NUM  1
 
 #define BOARD_SPI_SCK      4
@@ -84,8 +84,8 @@
 #define BOARD_VBAT_ADC_PIN 1
 #define BOARD_RC_RX_PIN    8
 #define BOARD_RC_TX_PIN    -1
-#define BOARD_RC_PROTOCOL  1
-#define BOARD_RC_BAUD      420000
+#define BOARD_RC_PROTOCOL  0   // 0 = SBUS（rc.cpp 目前只实现了 SBUS）
+#define BOARD_RC_BAUD      420000 // 仅 CRSF 用；SBUS 固定 100000
 #define BOARD_RC_UART_NUM  2
 
 #define BOARD_SPI_SCK      12
@@ -114,14 +114,26 @@
 
 #else
 // ---------------------- ESP32 (default) -------------------------
-// 默认板卡（也是当前项目实际使用的一套）
-
+// 默认板卡（也是当前项目实际使用的一套：E1 Mini V1.3Y）
+//
+// ⚠ 电机引脚里有两颗是 ESP32 的 strapping（启动配置）引脚，接线/改版前务必核对：
+//   GPIO12 = MTDI。上电瞬间若为高电平，ROM 会把 SPI flash 电压设成 1.8V，
+//            而模块上的 flash 是 3.3V → 直接启动失败（串口一片乱码或不输出）。
+//            用 MOSFET 直驱时栅极通常有下拉电阻，静态为低是安全的；但如果换成
+//            带内部上拉的驱动电路、或栅极下拉缺失，就会踩这个坑。
+//   GPIO15 = MTDO。上电为高会打开 SDIO slave 时序并让 ROM 在 UART0 输出启动日志；
+//            为低则抑制启动日志。不会导致启动失败，但"看不到 boot log"往往就是它。
+//   GPIO2  = 板载 LED。也是 strapping 引脚，上电必须为低或悬空才能进下载模式；
+//            若 LED 接法是 GPIO2 → 限流电阻 → 3.3V（灌电流），上电会被拉高，
+//            需要按住 BOOT 再按 RST 才能烧录。
+// 这些是硬件事实，不能靠改软件规避；若你的板子电机确实接在 12/15 上，
+// 请确认对应的下拉/驱动电路，别在没核实前改这里的引脚号。
 #define BOARD_MOTOR_PINS   {12, 13, 15, 14}
 #define BOARD_VBAT_ADC_PIN 36
 #define BOARD_RC_RX_PIN    4
 #define BOARD_RC_TX_PIN    -1
-#define BOARD_RC_PROTOCOL  1
-#define BOARD_RC_BAUD      420000
+#define BOARD_RC_PROTOCOL  0   // 0 = SBUS（rc.cpp 目前只实现了 SBUS，CRSF 分支是空壳）
+#define BOARD_RC_BAUD      420000 // 仅 CRSF 用；SBUS 固定 100000，见 rc.cpp
 #define BOARD_RC_UART_NUM  2
 
 #define BOARD_SPI_SCK      18
@@ -159,4 +171,10 @@
 #endif
 #if !defined(BOARD_WEB_RC_ENABLED)
 #define BOARD_WEB_RC_ENABLED 1
+#endif
+#if !defined(BOARD_RC_UART_NUM)
+#define BOARD_RC_UART_NUM 1
+#endif
+#if !defined(BOARD_RC_PROTOCOL)
+#define BOARD_RC_PROTOCOL 0
 #endif

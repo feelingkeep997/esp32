@@ -21,18 +21,21 @@
 //   alpha 为公开成员，可被参数系统（如 EST_RATES_LPF_A）在运行时直接改写。
 //
 // 重要参数:
-//   alpha       平滑系数，取值 (0, 1]；alpha == 1 表示"直通"（不滤波）。
+//   alpha       平滑系数，取值 [0, 1]；0 保持当前输出，1 表示直通（不滤波）。
 //   cutOffFreq  目标截止频率（Hz），配合采样周期 dt 由 setCutOffFrequency 反算 alpha。
 //
-// 边界情况与潜在风险:
-//   - alpha == 1 时走直通分支且不置 initialized；此时若随后把 alpha 改回 < 1，
-//     下一帧会按"首次输入"重新初始化，造成输出跳变。
-//   - alpha 必须落在 (0, 1]；传 0 会永久锁死输出为首个输入，传负值/大于 1 会发散。
+// 边界处理与注意事项:
+//   - 每次 update 都把 alpha 限制到 [0, 1]；NAN/INF 回退为 1（直通），避免输出发散。
+//   - 直通分支同步 output 和初始化状态，切回滤波时从最后一次输入继续，不会跳变。
+//   - setCutOffFrequency 的频率或 dt 非正、非有限时回退为直通。
 //   - reset() 只清除 initialized 标志，不清零 output；下次 update 会重新以输入初始化。
 //   - T = Vector 时依赖 Vector 的 -= / * 运算符（见 vector.h），未做单位归一。
 // ============================================================================
 
 #pragma once
+
+#include <algorithm>
+#include <cmath>
 
 template <typename T>
 class LowPassFilter {
@@ -40,26 +43,33 @@ public:
 	float alpha; // 平滑系数，1 表示禁用滤波（直通）
 	T output;
 
-	LowPassFilter(float alpha): alpha(alpha) {};
+	LowPassFilter(float alpha): alpha(sanitizeAlpha(alpha)) {};
 
 	// 送入一个新样本，返回滤波结果（并同步更新 output）
 	T update(const T input) {
-		if (alpha == 1) { // 直通模式：不滤波，直接返回输入（此时 output 不更新）
-			return input;
-		}
+		alpha = sanitizeAlpha(alpha); // 参数可被运行时直接改写，每次更新都校验
 
 		if (!initialized) { // 首个样本：以输入为初值，避免从零缓慢爬升
 			output = input;
 			initialized = true;
 		}
 
+		if (alpha == 1) { // 直通也同步内部状态，切回滤波时不会重新初始化
+			output = input;
+			return output;
+		}
+
 		return output += alpha * (input - output);
 	}
 
 	// 由截止频率与采样周期反算 alpha（一阶 RC 离散化公式）
-	// cutOffFreq: 截止频率 Hz；dt: 采样周期 s。调用方需保证 dt > 0。
+	// 参数无效时退回直通，避免产生 NAN 或锁死输出。
 	void setCutOffFrequency(float cutOffFreq, float dt) {
-		alpha = 1 - exp(-2 * (float)M_PI * cutOffFreq * dt);
+		if (!std::isfinite(cutOffFreq) || !std::isfinite(dt) || cutOffFreq <= 0 || dt <= 0) {
+			alpha = 1;
+			return;
+		}
+		alpha = sanitizeAlpha(1.0f - std::exp(-6.28318530717958647692f * cutOffFreq * dt));
 	}
 
 	// 复位为"未初始化"状态；注意不会清零 output（见文件头风险说明）
@@ -68,6 +78,10 @@ public:
 	}
 
 private:
+	static float sanitizeAlpha(float value) {
+		return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f;
+	}
+
 	bool initialized = false; // 是否已用首个样本完成初始化
 };
 
@@ -85,6 +99,8 @@ private:
 //   过程噪声 q    系统内在不确定度（模型越不可信/信号变化越快 → q 越大）
 //   测量噪声 r    传感器噪声方差（噪声越大 → r 越大，越少采信观测）
 //
+
+
 // 数学公式（标准一维卡尔曼；本实现状态转移 A=1、观测矩阵 H=1、无控制量）:
 //   符号约定:
 //     x̂ₖ   第 k 步状态估计          zₖ   第 k 步观测（即 update 的入参 input）
@@ -93,11 +109,11 @@ private:
 //
 //   ① 预测（时间更新，A=1）:
 //        x̂ₖ⁻ = x̂ₖ₋₁                     状态预测：恒等模型，预测值 = 上一估计
-//        Pₖ⁻ = Pₖ₋₁ + Q                 协方差预测：叠加过程噪声
+//        Pₖ⁻ = Pₖ₋₁ + Q                 协方差预测：叠加过程噪声 Q=过程噪声方差
 //   ② 更新（测量更新，H=1）:
 //        Kₖ   = Pₖ⁻ / (Pₖ⁻ + R)         增益（0 < K < 1，衡量该信观测多少）
-//        x̂ₖ   = x̂ₖ⁻ + Kₖ · (zₖ - x̂ₖ⁻)   用观测修正状态
-//        Pₖ   = (1 - Kₖ) · Pₖ⁻           更新协方差：观测带来信息，不确定度下降
+//        x̂ₖ   = x̂ₖ⁻ + Kₖ · (zₖ - x̂ₖ⁻)    用观测修正状态
+//        Pₖ   = (1 - Kₖ) · Pₖ⁻          更新协方差：观测带来信息，不确定度下降
 //
 //   为书写简洁，代码里把"预测值"直接记作 x、P（即 x̂ₖ⁻→x，Pₖ⁻→P），
 //   于是 ① ② 与下方 update() 的 1)~4) 一一对应：
@@ -106,6 +122,9 @@ private:
 //   3) 更新: x = x + K * (z - x) ← x̂ₖ   = x̂ₖ⁻ + Kₖ·(zₖ - x̂ₖ⁻)
 //   4) 修正: P = (1 - K) * P     ← Pₖ   = (1 - Kₖ)·Pₖ⁻
 //
+
+
+
 // 与 LowPassFilter 的关系:
 //   更新式形式完全一致，区别只是这里的 alpha 换成了实时计算的 K；若 K 恒为常数，
 //   本滤波器即退化为 LowPassFilter。
@@ -118,8 +137,9 @@ private:
 //   - r/q 越大 → 越平滑、响应越慢；r/q 越小 → 越跟随、噪声越明显。
 //   - 常见做法：r 取"传感器实测噪声方差"，q 取"每步状态变化量的方差"。
 //
-// 边界情况与潜在风险:
-//   - q < 0 或 r <= 0 会使增益越界（K < 0 或 K > 1）并导致发散，调用方须保证合法。
+// 边界处理与注意事项:
+//   - q/r 的负值和非有限值在 update 时按 0 处理；r == 0 表示完全信任测量值。
+//   - P、q、r 全为 0 时增益取 0，保持当前估计，避免 0 / 0；中间量用 double 防溢出。
 //   - T = Vector 时三轴共用同一个 P/q/r（假设各轴噪声同分布）；若各轴噪声差异大，
 //     应为每轴各建一个 KalmanFilter<float>。
 //   - T 需支持 +(T)、-(T) 和 *(float)（工程内 float 与 Vector 均满足）。
@@ -138,17 +158,22 @@ public:
 
 	// 送入一个观测样本，返回滤波后的状态估计（并同步更新 output 与协方差 P）
 	T update(const T input) {
-		// 1) 预测：状态保持不变，但过程噪声让不确定度增大
-		errorCovariance += q;
+		// q/r 可被运行时改写；负值和非有限值均按 0 处理，r == 0 表示无测量噪声。
+		q = std::isfinite(q) ? std::max(q, 0.0f) : 0.0f;
+		r = std::isfinite(r) ? std::max(r, 0.0f) : 0.0f;
+		if (!std::isfinite(errorCovariance) || errorCovariance < 0) {
+			errorCovariance = 1.0f;
+		}
 
-		// 2) 卡尔曼增益 K = P / (P + r)，恒落在 (0, 1) 内
-		float K = errorCovariance / (errorCovariance + r);
+		// 用 double 计算中间量，避免 P + q 或 P + r 在 float 中溢出。
+		const double predictedCovariance = static_cast<double>(errorCovariance) + q;
+		const double denominator = predictedCovariance + r;
+		const float K = denominator > 0 ? static_cast<float>(predictedCovariance / denominator) : 0.0f;
 
-		// 3) 状态更新：按增益把估计朝观测方向修正
 		output = output + (input - output) * K;
-
-		// 4) 协方差更新：观测提供了新信息，不确定度下降
-		errorCovariance *= (1 - K);
+		errorCovariance = denominator > 0
+			? static_cast<float>(predictedCovariance * r / denominator)
+			: 0.0f; // P、q、r 全为 0 时保持当前估计，避免 0 / 0。
 
 		return output;
 	}

@@ -9,7 +9,10 @@
 //   - 约定：四元数描述"机体坐标系 -> 世界坐标系"的旋转；
 //   - fromEuler 使用 ZYX 内旋（yaw-pitch-roll）顺序，与 toEuler 互为逆运算；
 //   - rotate() 用于把增量旋转（如陀螺仪积分）叠加到当前姿态上；
-//   - rotateVector(v,q) 通过 conjugateInversed 把向量从机体系旋到世界系；
+//   - conjugate(v) = q·v·q⁻¹ 把向量从机体系旋到世界系；
+//     conjugateInversed(v) = q⁻¹·v·q 反向，把世界系向量旋到机体系；
+//     rotateVector(v,q) 等价于 conjugateInversed(v)，即 **世界系 → 机体系**
+//     （它的行内注释曾写反，已改正，详见函数处说明）；
 //   - 所有构造/运算后应保持单位化（rotate/between 默认 normalize=true）。
 //
 // 输入/输出:
@@ -245,7 +248,15 @@ public:
 		return rotated;
 	}
 
-	// 用四元数 q 旋转向量 v（机体系 -> 世界系），等价于 q.conjugateInversed(v)
+	// 用四元数 q 旋转向量 v，等价于 q.conjugateInversed(v)，即 **世界系 -> 机体系**。
+	// ⚠️ 本行注释原先写成"机体系 -> 世界系"，与实现（q⁻¹·v·q）相反，已改正。
+	//    工程里的实际用法也都是按"世界系→机体系"来的：
+	//      controlAttitude()/applyAcc()/applyLevel()/invertedFailsafe() 都是
+	//      rotateVector(Vector(0,0,1), attitude)，得到"世界 up 在机体系下的表示"，
+	//      其 z 分量正好等于 cos(倾角)——这是判倒置、算 tilt 的依据。
+	//    要做机体系→世界系请用 conjugate()，例如 estimateVelZ() 里的
+	//      accWorld = attitude.conjugate(acc)。
+	//    调用点里那些写着"机体 Z 轴在世界系方向"的行内注释同样是反的，看实现别看注释。
 	static Vector rotateVector(const Vector& v, const Quaternion& q) {
 		return q.conjugateInversed(v);
 	}

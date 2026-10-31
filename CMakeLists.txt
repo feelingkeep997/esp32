@@ -1,4 +1,4 @@
-# CF-Drone ESP-IDF Project - Keil-style layered layout
+# hhh-flight ESP-IDF Project - Keil-style layered layout
 #   User -> application -> Drivers -> Bsp -> Middlewares
 # Build system stays ESP-IDF/CMake; the layers above are registered as components.
 
@@ -14,4 +14,4 @@ set(EXTRA_COMPONENT_DIRS
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-project(cf-drone)
+project(hhh-flight)

@@ -9,6 +9,7 @@ __pycache__/
 # IDE
 .vscode/
 .clangd
+.cache/
 .agents/
 .workbuddy/
 .workbuddy-ai/

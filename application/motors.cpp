@@ -27,10 +27,11 @@
 //   - 修改 MOT_PWM_FREQ/RES 或 MOT_PIN_* 参数会通过回调重新调用 setupMotors()，
 //     重复配置 LEDC 定时器/通道属幂等操作，但会短暂打断输出。
 //   - motors_initialized 未置位前 sendMotors() 直接返回，防止初始化前写通道。
-//   - getDutyCycle 在电调模式下若 pwmFrequency 为 0 会除零（参数被改成 0 时需警惕）。
+//   - getDutyCycle / setupMotors 对 pwmFrequency(<=0) 与 pwmResolution(不在 1~14)
+//     都做了钳位兜底，参数被写坏时不会除零或移位溢出。
 //   - 电机下标顺序（RL/RR/FR/FL）与混控符号必须与机架实际转向一致，接错会翻转。
-//   - testMotor() 会占用主循环 3 秒（内部用 pause 走时间），期间控制逻辑不推进；
-//     须在解锁前使用，解锁后控制循环会覆盖 motors[]，测试效果被打断。
+//   - testMotor() 会占用通信任务 3 秒（内部用 pause 走时间），期间控制逻辑不推进；
+//     已解锁时直接拒绝执行，避免"控制环停摆 + 单电机常转"导致翻机。
 // ============================================================================
 
 #include "globals.h"
@@ -71,23 +72,33 @@ void delay_ms(uint32_t ms) {
 	vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
+// PWM 分辨率合法区间（ESP32 LEDC 低速模式支持 1~14 bit）。
+// MOT_PWM_RES 是可写参数，写成 0/负数/过大都会让 (1 << res) 溢出或得到 0 满量程，
+// 因此所有用到分辨率的地方都先过这一层钳位。
+static int safePwmResolution() {
+	return (pwmResolution >= 1 && pwmResolution <= 14) ? pwmResolution : 10;
+}
+
 // 初始化电机 PWM：配置 LEDC 定时器与 4 路通道，并先把引脚拉低确保上电不转
 void setupMotors() {
 	print("Setup Motors\n");
 
 	// ---- 配置 LEDC 定时器（4 路通道共用，保证频率与分辨率一致）----
+	int resBits = safePwmResolution();
+	int freqHz = (pwmFrequency > 0) ? pwmFrequency : 25000; // MOT_PWM_FREQ=0 会让 LEDC 拒绝配置
+
 	ledc_timer_config_t timer_conf = {};
 	timer_conf.speed_mode = LEDC_LOW_SPEED_MODE;
-	timer_conf.duty_resolution = (ledc_timer_bit_t)pwmResolution;
+	timer_conf.duty_resolution = (ledc_timer_bit_t)resBits;
 	timer_conf.timer_num = LEDC_TIMER_0;
-	timer_conf.freq_hz = pwmFrequency;
+	timer_conf.freq_hz = freqHz;
 	timer_conf.clk_cfg = LEDC_AUTO_CLK;
 	esp_err_t ret = ledc_timer_config(&timer_conf);
 	if (ret != ESP_OK) {
 		print("LED timer config failed: %d\n", ret);
 	}
 
-	resolution_bits = (ledc_timer_bit_t)pwmResolution;
+	resolution_bits = (ledc_timer_bit_t)resBits;
 
 	// ---- 逐路配置 4 个 LEDC 通道（通道号 == 电机下标）----
 	for (int i = 0; i < 4; i++) {
@@ -114,17 +125,24 @@ void setupMotors() {
 }
 
 // 将归一化推力（0 ~ 1）换算为 LEDC 占空比计数值（0 ~ 2^pwmResolution - 1）
+// 电调模式下需要用 pwmFrequency 把脉宽换算成占空比，而 MOT_PWM_FREQ 是可写参数：
+// 一旦被写成 0（或负数）就会除零/得到负周期，因此这里做下限保护。
 int getDutyCycle(float value) {
 	value = std::clamp(value, 0.0f, 1.0f);
+	const int resBits = safePwmResolution();
+	const float fullScale = (float)((1 << resBits) - 1);
 	if (pwmMax >= 0) { // 电调（ESC）模式：以脉宽 µs 表示油门
 		// 先把 0~1 映射到 pwmMin~pwmMax 脉宽；value==0（停转）时改用 pwmStop 停机脉宽
 		float pwm = mapf(value, 0, 1, (float)pwmMin, (float)pwmMax);
 		if (value == 0) pwm = pwmStop;
 		// 再把脉宽 µs 换算为占空比：单个 PWM 周期 = 1e6 / pwmFrequency µs
-		float duty = mapf(pwm, 0, 1000000.0f / pwmFrequency, 0, (float)((1 << pwmResolution) - 1));
-		return (int)round(duty);
+		// pwmFrequency 非法时退化为 50Hz（标准电调刷新率），避免除零
+		int freqHz = (pwmFrequency > 0) ? pwmFrequency : 50;
+		float periodUs = 1000000.0f / (float)freqHz;
+		float duty = mapf(pwm, 0, periodUs, 0, fullScale);
+		return (int)round(std::clamp(duty, 0.0f, fullScale));
 	} else { // 纯占空比模式（MOSFET 直驱）：0 ~ 1 直接线性对应 0 ~ 满量程
-		return (int)round(value * ((1 << pwmResolution) - 1));
+		return (int)round(value * fullScale);
 	}
 }
 
@@ -144,14 +162,28 @@ bool motorsActive() {
 
 // 单电机测试：以 30% 油门转动 3 秒后停转。
 // 由 CLI 命令 mfr/mfl/mrr/mrl 调用，用于装机后桨叶转向/接线检查。
-// 须在解锁前使用：解锁后控制循环会覆盖 motors[]，测试效果会被打断。
+// 多任务改造：必须先置 controlPaused 挂起控制任务，否则控制环每 1ms 就会把
+// motors[] 覆盖掉（未解锁时清零），测试电机根本不会转。
+// 安全约束：已解锁时直接拒绝执行。旧版不做任何检查，一旦在解锁状态下误敲
+// mfr/mfl，控制环被挂起 3 秒、failsafe 同时停摆，而单个电机以 30% 常转 ——
+// 飞机会立刻翻掉。测试必须在上锁状态下进行。
 void testMotor(int n) {
+	if (armed) {
+		print("已解锁状态禁止测试电机，请先 disarm\n");
+		return;
+	}
+	if (n < 0 || n > 3) {
+		print("电机编号非法: %d（应为 0~3）\n", n);
+		return;
+	}
 	print("Testing motor %d\n", n);
+	controlPaused = true;   // 挂起控制任务输出，独占 motors[]/PWM（pause() 结束时恢复原值）
 	motors[n] = 0.3f;
 	delay_ms(50);
 	sendMotors();
 	pause(3);
 	motors[n] = 0;
 	sendMotors();
+	controlPaused = false;  // 显式清零：pause() 只是恢复调用前的值，这里由本函数负责收尾
 	print("Done\n");
 }

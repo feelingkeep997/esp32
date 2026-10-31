@@ -10,9 +10,10 @@
 //   - UDP 无连接：默认向广播地址发送，收到地面站数据后才把对端学习为单播；
 //     若地面站更换 IP，需等其再次发包才会重新定向。
 //   - AP 模式下 sendWiFi() 始终广播；STA 模式下未连上路由器则直接放弃发送。
-//   - ssid/pass 暂存缓冲为 64 字节，而 esp_wifi 的 SSID 上限 32、密码上限 64，
-//     用 strcpy 拷入配置结构，超长 SSID（来自 NVS）存在越界风险。
-//   - configWiFi() 只写 NVS，不支持热切换，需重启生效。
+//   - ssid/pass 暂存缓冲为 64 字节，写入 esp_wifi 配置结构时用 strlcpy 按目标字段
+//     实际容量截断（ap.ssid 只有 32 字节），因此超长 SSID 会被静默截短而不是越界。
+//   - configWiFi() 只写 NVS，不支持热切换，需重启生效；且不校验长度，超长部分在
+//     setupWiFi() 里才被截断。
 //   - receiveWiFi() 为非阻塞（MSG_DONTWAIT），需由主循环高频调用。
 
 #include "globals.h"
@@ -29,7 +30,9 @@
 #include <string.h>
 
 // NVS 读写接口（实现在 main/parameters.cpp）
-extern nvs_handle_t nvs_storage;
+// 注意：不要在这里 extern nvs_storage —— 它在 parameters.cpp 中是 static（内部链接），
+//       声明一个 extern 只是"碰巧"没被引用所以链接期不报错，一旦有人用它就是未定义符号。
+//       需要读写字符串请走下面这两个封装。
 extern void nvsGetString(const char* key, char* out, size_t outLen, const char* defaultVal);
 extern void nvsPutString(const char* key, const char* val);
 
@@ -37,6 +40,10 @@ extern void nvsPutString(const char* key, const char* val);
 // 可通过参数 WIFI_MODE 修改，修改后需重启生效
 const int W_DISABLED = 0, W_AP = 1, W_STA = 2;
 int wifiMode = W_AP;      // 默认 AP：无路由器环境下也能连接地面站
+// AP 加密方式（参数 WIFI_AP_AUTH，重启生效）：0=开放热点（无密码），1=WPA2-PSK。
+// 默认开放仅用于排查 iPhone 等客户端的 WPA2 握手兼容问题；
+// 串口执行 `p WIFI_AP_AUTH 1` 后 reboot 即可恢复密码保护。
+int wifiApAuth = 0;
 int udpLocalPort = 14550; // 本地 UDP 监听端口（MAVLink 默认端口），参数 WIFI_LOC_PORT
 int udpRemotePort = 14550;// 远端 UDP 目标端口（地面站端口），参数 WIFI_REM_PORT
 
@@ -114,16 +121,30 @@ void setupWiFi() {
 
 	if (wifiMode == W_AP) {
 		// ---- AP 模式：从 NVS 读取热点名称/密码，首次上电使用默认值 ----
-		nvsGetString("WIFI_AP_SSID", ssid, sizeof(ssid), "Drone_WiFi");
-		nvsGetString("WIFI_AP_PASS", pass, sizeof(pass), "12345678");
+		// SSID/密码都改用新的 NVS 键：旧固件可能已把历史凭证写进 WIFI_AP_SSID /
+		// WIFI_AP_PASS，若继续读旧键，默认值永远不会生效（表现为热点名改不掉或
+		// 默认密码提示错误）。换键后旧值自然失效，之后 CLI 的
+		// `ap <ssid> <password>` 仍可正常修改并保存。
+		nvsGetString("WIFI_AP_SSID2", ssid, sizeof(ssid), "feelingkeep");
+		nvsGetString("WIFI_AP_PASS2", pass, sizeof(pass), "12345678");
 
 		wifi_config_t wifi_config = {};
-		strcpy((char*)wifi_config.ap.ssid, ssid);
-		strcpy((char*)wifi_config.ap.password, pass);
-		wifi_config.ap.ssid_len = strlen(ssid);   // 显式给出 SSID 长度，兼容含 0x00 结尾的名字
+		// 用 strlcpy 而不是 strcpy：esp_wifi 里 ap.ssid 只有 32 字节、ap.password 64 字节，
+		// 而 CLI 的 `ap <ssid> <password>` 命令不校验长度，NVS 里可能存着超长字符串，
+		// strcpy 会直接踩穿 wifi_config_t 里后面的字段（含 authmode/pmf_cfg），
+		// 表现为"热点起不来"或更隐蔽的配置错乱。
+		strlcpy((char*)wifi_config.ap.ssid, ssid, sizeof(wifi_config.ap.ssid));
+		wifi_config.ap.ssid_len = strlen((char*)wifi_config.ap.ssid);   // 显式给出 SSID 长度，兼容含 0x00 结尾的名字
 		wifi_config.ap.channel = 1;               // 固定信道 1，便于地面站快速发现
 		wifi_config.ap.max_connection = 4;        // 最多允许 4 个客户端接入
-		wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+		if (wifiApAuth == 0) {
+			// 开放热点：authmode 必须为 OPEN 且密码为空，否则 esp_wifi_set_config 会拒绝
+			wifi_config.ap.authmode = WIFI_AUTH_OPEN;
+			wifi_config.ap.password[0] = '\0';
+		} else {
+			wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+			strlcpy((char*)wifi_config.ap.password, pass, sizeof(wifi_config.ap.password));
+		}
 		wifi_config.ap.pmf_cfg.required = false;  // 关闭 PMF 强制要求，兼容旧设备连接
 
 		// 固定本机 IP 为 192.168.4.1：DHCP 服务先停再改地址，改完重新启动
@@ -142,15 +163,18 @@ void setupWiFi() {
 		// 关闭省电模式：避免 sleep 造成遥测丢包与遥控延迟
 		printEspResult("esp_wifi_set_ps(NONE)", esp_wifi_set_ps(WIFI_PS_NONE));
 		printEspResult("esp_wifi_start", esp_wifi_start());
-		print("WiFi AP started: %s\n", ssid);
+		print("WiFi AP started: %s (%s)\n", ssid,
+			wifiApAuth == 0 ? "OPEN, no password" : "WPA2-PSK");
 	} else if (wifiMode == W_STA) {
 		// ---- STA 模式：连接外部路由器，凭证来自 NVS（默认空 = 无凭证） ----
 		nvsGetString("WIFI_STA_SSID", ssid, sizeof(ssid), "");
 		nvsGetString("WIFI_STA_PASS", pass, sizeof(pass), "");
 
 		wifi_config_t wifi_config = {};
-		strcpy((char*)wifi_config.sta.ssid, ssid);
-		strcpy((char*)wifi_config.sta.password, pass);
+		// 同 AP 分支：strlcpy 防超长 SSID/密码越界。
+		// threshold.authmode 保持零初始化(= WIFI_AUTH_OPEN)，否则 STA 会拒绝连接开放热点。
+		strlcpy((char*)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
+		strlcpy((char*)wifi_config.sta.password, pass, sizeof(wifi_config.sta.password));
 
 		printEspResult("esp_wifi_set_mode(STA)", esp_wifi_set_mode(WIFI_MODE_STA));
 		printEspResult("esp_wifi_set_config(STA)", esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -239,7 +263,13 @@ void printWiFiInfo() {
 		wifi_config_t conf;
 		esp_wifi_get_config(WIFI_IF_AP, &conf);
 		print("SSID: %s\n", conf.ap.ssid);
-		print("Password: ***\n"); // 出于安全考虑不打印明文密码
+		print("Security: %s\n", conf.ap.authmode == WIFI_AUTH_OPEN ? "Open (no password)" : "WPA2-PSK");
+		if (conf.ap.authmode == WIFI_AUTH_OPEN) {
+			print("Password: (none)\n");
+		} else {
+			// 仅本地串口可见；用方括号包住明文，便于发现尾随空格等不可见字符
+			print("Password: [%s]\n", conf.ap.password);
+		}
 		wifi_sta_list_t sta_list;
 		esp_wifi_ap_get_sta_list(&sta_list);
 		print("Clients: %d\n", sta_list.num); // 当前接入的客户端数量
@@ -257,14 +287,39 @@ void printWiFiInfo() {
 	print("MAVLink connected: %d\n", mavlinkConnected); // 是否已收到过地面站数据
 }
 
+// 去掉字符串两端空白：串口终端/复制粘贴可能在命令末尾带入空格，
+// 若原样存进 NVS，手机按可见字符输入就会一直提示"密码错误"。
+static void trimWhitespace(char* s) {
+	char* start = s;
+	while (*start == ' ' || *start == '\t') start++;
+	if (start != s) memmove(s, start, strlen(start) + 1);
+	size_t len = strlen(s);
+	while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = '\0';
+}
+
 // 保存 WiFi 凭证到 NVS（CLI 命令 ap/sta），重启后生效
 void configWiFi(bool ap, const char *ssid, const char *password) {
+	char s[64], p[64];
+	strlcpy(s, ssid ? ssid : "", sizeof(s));
+	strlcpy(p, password ? password : "", sizeof(p));
+	trimWhitespace(s);
+	trimWhitespace(p);
+
 	if (ap) {
-		nvsPutString("WIFI_AP_SSID", ssid);
-		nvsPutString("WIFI_AP_PASS", password);
+		// 先校验再写：避免把空 SSID 或非法密码写进 NVS，导致下次开机热点起不来
+		if (s[0] == '\0') {
+			print("SSID 不能为空，未保存\n");
+			return;
+		}
+		if (strlen(p) < 8 || strlen(p) > 63) {
+			print("AP 密码长度须为 8~63 字符，未保存\n");
+			return;
+		}
+		nvsPutString("WIFI_AP_SSID2", s);
+		nvsPutString("WIFI_AP_PASS2", p);
 	} else {
-		nvsPutString("WIFI_STA_SSID", ssid);
-		nvsPutString("WIFI_STA_PASS", password);
+		nvsPutString("WIFI_STA_SSID", s);
+		nvsPutString("WIFI_STA_PASS", p);
 	}
 	// 运行中的 WiFi 配置不便热切换，改为提示用户重启
 	print("✓ 重启后生效 Reboot to apply\n");

@@ -34,7 +34,11 @@
 //     故下降场景应配合遥控丢失判定一起使用。
 //   - invertedFailsafe 判定倒置超过 1.5s 直接停机（不尝试翻转自救），属"保机不保飞"策略。
 //   - batteryFailsafe 的 l3Latched 只在解锁状态下复位；重新解锁前若电压已恢复也需先上锁。
-//   - batteryVoltage 为 NAN（未接电池检测）时直接返回，不触发任何保护。
+//   - batteryVoltage 为 NAN/INF 时用 isfinite() 显式拦截后返回（NAN 参与任何比较都是 false，
+//     旧写法只是"碰巧"没触发保护，一旦后续加了 `>=` 判断就会漏过去）；
+//     低于 VBAT_ABSENT_THRESHOLD(0.5V) 视为未接电池检测，同样不触发任何保护。
+//   - descend() 依赖 mode 保持为 AUTO 才能持续递减推力；若 interpretControls 用模式通道
+//     覆盖了 AUTO，descend 会每帧重新初始化、推力被反复钳回 0.7（见 control.cpp 注释）。
 // ============================================================================
 
 #include "globals.h"
@@ -46,9 +50,15 @@
 bool isInverted = false;      // 当前是否处于倒置状态（供 LED 告警使用）
 float rcLossTimeout = 1;      // 遥控丢失判定时长（s），参数 SF_RC_LOSS_TIME
 float descendTime = 10;       // 受控下降时长（s），参数 SF_DESCEND_TIME
-#define WEB_RC_LOSS_TIMEOUT_MS 8000UL // 网页遥控失联判定（ms）
+// 网页遥控失联判定：直接复用 globals.h 里与 web_rc.cpp 共用的在线超时阈值。
+// 此前这里写死 8000 而 web_rc.cpp 用 10000，两者相差 2s，会出现
+// "保护已经触发、但 readWebRC() 仍认为在线并把 useWebRC 拉回 true"的重叠窗口。
+#define WEB_RC_LOSS_TIMEOUT_MS WEB_RC_ONLINE_TIMEOUT_MS
 #define INVERTED_COS_THRESHOLD -0.7f  // 机体 Z 轴与世界向上方向夹角余弦阈值（<-0.7 视为倒置）
 #define INVERTED_TIMEOUT        1.5f  // 倒置持续多久后停机（s）
+// autoFailsafe 的杆量变化死区：物理遥控的 11bit 通道即使不动也会有 ±1~2 LSB 抖动，
+// 逐位精确比较会让"人工接管"在失控下降中被噪声反复触发，descend 永远走不完。
+#define STICK_CHANGE_DEADBAND   0.02f
 
 // 保护总入口：按顺序执行各类保护（每个控制周期调用一次）
 void failsafe() {
@@ -99,13 +109,20 @@ void descend() {
 	}
 }
 
-// 人工接管：一旦检测到任意杆量发生变化，就从 AUTO 退出到 STAB，交还控制权。
-// 用 static 保存上一帧杆量，油门带 0.05 死区避免抖动误判。
+// 人工接管：一旦检测到任意杆量发生**明显**变化，就从 AUTO 退出到 STAB，交还控制权。
+// 用 static 保存上一帧杆量，四个轴统一带 STICK_CHANGE_DEADBAND 死区：
+// 物理遥控的 11bit 通道在摇杆不动时也会抖 ±1~2 LSB，若按精确相等比较，
+// 失控下降会被噪声立刻打断（mode 反复 AUTO→STAB→AUTO，descend 每帧重新初始化，
+// 推力被反复钳回 ALTHOLD_HOVER_THRUST，飞机永远降不下来）。
 void autoFailsafe() {
 	static float roll, pitch, yaw, throttle;
-	if (roll != controlRoll || pitch != controlPitch || yaw != controlYaw || std::fabs(throttle - controlThrottle) > 0.05) {
-		if (mode == AUTO) mode = STAB;
-	}
+	bool changed = std::fabs(roll - controlRoll) > STICK_CHANGE_DEADBAND
+	            || std::fabs(pitch - controlPitch) > STICK_CHANGE_DEADBAND
+	            || std::fabs(yaw - controlYaw) > STICK_CHANGE_DEADBAND
+	            || std::fabs(throttle - controlThrottle) > 0.05f;
+	// NAN 安全：网页遥控不提供模式通道时 controlMode 为 NAN，但杆量始终是有限值；
+	// 若杆量本身为 NAN，fabs 比较结果为 false，不会误触发接管。
+	if (changed && mode == AUTO) mode = STAB;
 	roll = controlRoll;
 	pitch = controlPitch;
 	yaw = controlYaw;
@@ -119,7 +136,7 @@ void webRCLossFailsafe() {
 	if (!webRCEnabled || !useWebRC) return;
 	if (!armed) return;
 	if ((unsigned long)(esp_timer_get_time() / 1000) - webRCLastUpdate > WEB_RC_LOSS_TIMEOUT_MS) {
-		print("Web RC连接丢失，启动下降\n");
+		printNonBlocking("Web RC连接丢失，启动下降\n");
 		descend();
 		webRCEnabled = false;
 		useWebRC = false;
@@ -134,16 +151,19 @@ void invertedFailsafe() {
 		isInverted = false;
 		return;
 	}
-	Vector worldUp = Quaternion::rotateVector(Vector(0, 0, 1), attitude);
+	// rotateVector = 世界系→机体系，所以 bodyUp 是"世界 up 轴在机体系下的表示"，
+	// bodyUp.z = cos(倾角)。倾角 > ~135° 时 cos < -0.7 → 判定倒置。
+	// （变量名沿用旧的 worldUp，但它是机体系下的向量，别看名字看注释。）
+	Vector bodyUp = Quaternion::rotateVector(Vector(0, 0, 1), attitude);
 	static float invertedStartTime = 0;
-	if (worldUp.z < INVERTED_COS_THRESHOLD) {
+	if (bodyUp.z < INVERTED_COS_THRESHOLD) {
 		isInverted = true;
 		if (invertedStartTime == 0) invertedStartTime = t;
 		if (t - invertedStartTime > INVERTED_TIMEOUT) {
 			armed = false;
 			thrustTarget = 0.0f;
 			invertedStartTime = 0;
-			print("倒置保护：停机\n");
+			printNonBlocking("倒置保护：停机\n");
 		}
 	} else {
 		isInverted = false;
@@ -161,6 +181,7 @@ void batteryFailsafe() {
 	static float lowSince = 0.0f;      // 低电压起始时间（0 = 未计时）
 	static float l3LastNotify = 0.0f;  // 上次告急提示时间（限速打印）
 
+	if (!std::isfinite(batteryVoltage)) return; // NAN/INF：读数不可信，不做任何保护（见下方说明）
 	if (batteryVoltage < VBAT_ABSENT_THRESHOLD) return; // 未接电池检测，跳过
 	if (!armed) { // 上锁状态：清空所有保护状态
 		l3Latched = false;
@@ -171,7 +192,7 @@ void batteryFailsafe() {
 
 	if (l3Latched) { // 已进入强制下降：每 2s 提示一次，持续下降
 		if (t - l3LastNotify >= 2.0f) {
-			print("电池电量告急(%.2fV)，持续降落，推力%.0f%%\n",
+			printNonBlocking("电池电量告急(%.2fV)，持续降落，推力%.0f%%\n",
 			      batteryVoltage, thrustTarget * 100.0f);
 #if WEB_RC_ENABLED
 			char warnBuf[64];
@@ -214,7 +235,7 @@ void batteryFailsafe() {
 	if (criticalAction) { // 告急：锁定并强制下降
 		l3Latched = true;
 		l3LastNotify = 0.0f;
-		print("电池电量告急(%.2fV)，进入自动降落\n", batteryVoltage);
+		printNonBlocking("电池电量告急(%.2fV)，进入自动降落\n", batteryVoltage);
 #if WEB_RC_ENABLED
 		char warnBuf[64];
 		snprintf(warnBuf, sizeof(warnBuf), "电池电量告急(%.2fV) 进入自动降落", batteryVoltage);
@@ -227,7 +248,7 @@ void batteryFailsafe() {
 	// 低电量：直接上锁停机
 	armed = false;
 	thrustTarget = 0.0f;
-	print("电量低(%.2fV)，自动上锁\n", batteryVoltage);
+	printNonBlocking("电量低(%.2fV)，自动上锁\n", batteryVoltage);
 #if WEB_RC_ENABLED
 	char warnBuf[64];
 	snprintf(warnBuf, sizeof(warnBuf), "电量低(%.2fV) 已自动上锁", batteryVoltage);

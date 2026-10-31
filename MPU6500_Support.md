@@ -71,7 +71,7 @@ GPIO 10  →    CS
 ### 1. 清理之前的构建
 
 ```bash
-cd /D/esp32/esp32project/CF-Drone-main
+cd /D/esp32/esp32project/hhh-flight
 idf.py fullclean
 ```
 

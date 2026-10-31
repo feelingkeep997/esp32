@@ -1,37 +1,26 @@
 // ============================================================================
-// main.cpp —— 程序入口与主循环（ESP-IDF 移植版）
+// main.cpp —— 程序入口（任务调度见 application/freertos_demo.cpp）
 //
 // 职责:
-//   1) 定义全局状态变量（t/dt、控制输入、姿态、电机相关等，原 CF-Drone.ino 中的全局量）；
+//   1) 定义全局状态变量（t/dt、控制输入、姿态等）；
 //   2) 初始化控制台 UART（UART0，115200）；
 //   3) 执行一次性初始化 setup()；
-//   4) 运行 app_main() 主循环，按固定顺序调度各模块。
-//
-// 关键逻辑:
-//   - app_main() 先初始化 NVS（参数系统与 WiFi 都依赖它），NVS 损坏时自动擦除重建；
-//   - setup() 按"参数 → LED → 电机 → WiFi → Web RC → IMU → 遥控"的顺序初始化，
-//     期间用 LED 常亮表示正在初始化；
-//   - loop() 是控制主循环，执行顺序对控制正确性至关重要（见下方注释）。
-//
-// 输入/输出:
-//   无参数。输入来自各外设（IMU/遥控/WiFi），输出为电机 PWM 与日志。
+//   4) 调用 freertos_demo() 启动任务调度（control/comm/housekeeping 三任务，
+//      任务结构与同步机制见 freertos_demo.cpp 头注释）。
 //
 // 边界情况与潜在风险:
 //   - 全局变量在此定义（而非在 globals.h），其余模块通过 extern 引用；
-//     新增全局量时需同步在 globals.h 中声明。
-//   - loop() 末尾的 vTaskDelay(1 tick) 是为了喂看门狗；若某模块耗时过长
-//     （如 HTTP 处理、参数批量写 flash），仍可能触发看门狗复位。
-//   - 所有模块都在同一个任务（主任务）里顺序执行，没有多任务并发保护；
-//     HTTP/ESP-NOW 回调在其它任务里，通过队列或标志与主循环交互（见 web_rc.cpp/espnow.cpp）。
-//   - 初始化顺序不能随意调换：例如 setupMotors() 必须在 sendMotors() 之前，
+//     新增全局量时需同步在 globals.h 声明。
+//   - 初始化顺序不能随意调换：setupMotors() 必须在 sendMotors() 之前，
 //     setupParameters() 必须在依赖参数的各模块之前。
-//   - 若 IMU 初始化失败（imuOK=false），程序不会中止，但会禁止解锁（见 control.cpp）。
+//   - 若 IMU 初始化失败（imuOK=false），程序不会中止，但会禁止解锁。
 // ============================================================================
 
-// CF-Drone main entry point - ESP-IDF port
-// Entry point: app_main() + main loop
+// hhh-flight main entry point - ESP-IDF port
+// Entry point: app_main() -> init -> freertos_demo()
 
 #include "globals.h"
+#include "freertos_demo.h"
 #include "nvs_flash.h"
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -42,7 +31,7 @@
 #include <math.h>
 
 // ============================================================
-// Global variable definitions (originally in CF-Drone.ino)
+// 全局变量定义
 // ============================================================
 float t = NAN;
 float dt;
@@ -77,10 +66,13 @@ static void initConsoleUART() {
 }
 
 // ============================================================
-// Setup：一次性初始化（顺序有依赖，勿随意调换）
+// Setup：一次性初始化（顺序有依赖，勿随意调换；必须在 freertos_demo() 之前完成）
 // ============================================================
 static void setup() {
 	print("程序开始初始化！\n");
+	// 编译时间戳：烧录后用于确认板子里跑的到底是不是刚编出来的固件
+	// （排查"改了代码但行为没变"时，这行是唯一可靠的判据）
+	print("固件编译时间: %s %s\n", __DATE__, __TIME__);
 	disableBrownOut();   // 关闭欠压复位，避免电机启动瞬间掉压导致重启
 	setupParameters();   // 最先初始化：后续模块的配置都来自参数
 	setupLED();
@@ -100,31 +92,7 @@ static void setup() {
 }
 
 // ============================================================
-// Main loop：控制主循环（执行顺序对控制正确性至关重要）
-// ============================================================
-static void loop() {
-	readIMU();               // 1) 采样 IMU（拿到最新 gyro/acc）
-	step();                  // 2) 推进时间基准（更新 t/dt，供后续滤波/PID 使用）
-	readRC();                // 3) 采样遥控（更新控制输入与 controlTime）
-#if WEB_RC_ENABLED
-	readWebRC();             // 4) 刷新网页遥控在线标志
-	processConsoleCommandQueue(); // 5) 执行网页控制台排队的命令
-#endif
-	estimate();              // 6) 姿态/速度估计（依赖 IMU 与时间）
-	updateBatteryVoltage();  // 7) 刷新电池电压（供保护与显示）
-	control();               // 8) 控制链（含 failsafe，输出 motors[]）
-	sendMotors();            // 9) 下发电机 PWM
-	handleInput();           // 10) 处理串口 CLI 输入
-#if WIFI_ENABLED
-	processMavlink();        // 11) MAVLink 遥测收发
-#endif
-	logData();               // 12) 飞行日志采样（仅解锁时）
-	syncParameters();        // 13) 参数回写 NVS（1Hz、未飞行时）
-	updateLED();             // 14) 刷新状态灯
-}
-
-// ============================================================
-// ESP-IDF 入口
+// ESP-IDF 入口：初始化 -> 启动任务调度 -> 退出主任务
 // ============================================================
 extern "C" void app_main() {
 	// 初始化 NVS（参数系统与 WiFi 都依赖）；损坏/版本不符时擦除后重建
@@ -137,13 +105,12 @@ extern "C" void app_main() {
 	// 初始化控制台 UART（UART0）
 	initConsoleUART();
 
-	// 一次性初始化
+	// 一次性初始化（必须在任务启动前完成，避免并发初始化）
 	setup();
 
-	// 主循环（运行在主任务上）
-	while (true) {
-		loop();
-		// 让出 1 个 tick，防止看门狗超时
-		vTaskDelay(pdMS_TO_TICKS(1));
-	}
+	// 启动 FreeRTOS 任务调度（见 freertos_demo.cpp）
+	freertos_demo();
+
+	// app_main 主任务使命完成，删除自身（调度器继续运行）
+	vTaskDelete(NULL);
 }

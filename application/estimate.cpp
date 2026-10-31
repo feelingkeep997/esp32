@@ -37,8 +37,14 @@
 #include "globals.h"
 #include "cf_math.h"
 
-float accWeight = 0.003f;                // 加速度计对姿态的修正权重（很小，长期修正）
-float levelWeight = 0;                   // 水平修正权重（0 = 关闭）
+float accWeight = 0.003f;                // 加速度计对姿态的修正权重（落地/电机停时使用）
+float accWeightInFlight = 0.0005f;       // 飞行中加速度计修正权重（很小：1kHz 下 5° 误差约 2.5°/s 的纠正速率，
+                                         // 只用于消除陀螺慢漂，不干扰动态响应）
+float levelWeight = 0;                   // 水平修正权重（0 = 关闭）。
+                                         // ⚠️ 这是"无物理参考"的水平拖拽：它把姿态估计强行拉向水平，
+                                         // 而不看真实重力方向。飞行中它与 trim 目标互相打架（trim 越大越明显），
+                                         // 且会掩盖真实倾斜 → 表现为"怎么加 trim 都往一边漂"。
+                                         // 2026-10-18 起让位给 applyAcc() 的 acc 重力参考，默认关闭，不要再依赖它。
 float levelMaxTilt = radians(30);        // 水平修正允许的最大倾角
 float levelGateThreshold = 0.2f;         // 杆量门控阈值：杆量越大越不修正（机动时不干扰）
 float levelBiasGain = 0;                 // 陀螺零偏在线学习增益（0 = 关闭）
@@ -87,15 +93,34 @@ void applyGyro() {
 	attitude = Quaternion::rotate(attitude, Quaternion::fromRotationVector(rates * dt)); // 增量旋转
 }
 
-// 加速度计修正：仅在"已着陆且静止"时，用重力方向缓慢纠正姿态漂移。
-// landed 判据：电机不转 且 |acc| 接近 1g（在 ±10% 内）。
-// 注意：飞行中/机动时加速度不等于重力，故此处不做修正（交给陀螺积分）。
+// 加速度计修正：用重力方向纠正姿态估计的漂移。
+// 【2026-10-18 修订 · 关键】原先只在"已着陆"（电机停）时修正，飞行中姿态完全没有物理参考，
+//   任何陀螺残余偏置/振动表观漂移都会无界积累 → 起飞后机体持续倾斜、朝固定方向侧漂，
+//   而用 trim 去补又会被 levelWeight 的"假水平拖拽"抵消 → 表现为"怎么调都往一边漂"。
+//   现在飞行中也用 acc 做参考，但必须三重门控，否则机动产生的线加速度会被当成重力：
+//     1) |acc| 与 1g 偏差 > 15% → acc 不可信（爬升/俯冲/振动过大），本帧放弃；
+//     2) 杆量接近中位 → 打杆时以飞手意图为准，不做修正；
+//     3) 权重极小（accWeightInFlight），只吃慢漂，不影响动态响应。
+// landed 判据不变：电机不转 且 |acc| 接近 1g（±10%）——落地后走大权重快速收敛。
 void applyAcc() {
 	float accNorm = acc.norm();
 	landed = !motorsActive() && std::fabs(accNorm - ONE_G) < ONE_G * 0.1f;
-	if (!landed) return;
-	Vector up = Quaternion::rotateVector(Vector(0, 0, 1), attitude); // 机体 Z 轴在世界系方向
-	Vector correction = Vector::rotationVectorBetween(acc, up) * accWeight; // 误差 * 小权重
+
+	float weight;
+	if (landed) {
+		weight = accWeight;                       // 静止：快速收敛到重力方向
+	} else {
+		if (std::fabs(accNorm - ONE_G) > ONE_G * 0.15f) return; // 线加速度过大，acc 不代表重力
+		float stick = std::max(std::fabs(controlRoll), std::fabs(controlPitch));
+		float gate = std::clamp(1.0f - stick / levelGateThreshold, 0.0f, 1.0f);
+		if (gate <= 0.0f) return;                 // 正在打杆：不干预
+		weight = accWeightInFlight * gate;
+	}
+
+	// rotateVector = 世界系→机体系：up 是"世界 up 轴在机体系下的表示"，
+	// 与 acc（本身就是机体系测量值）同坐标系，才能直接求两者之间的旋转矢量
+	Vector up = Quaternion::rotateVector(Vector(0, 0, 1), attitude);
+	Vector correction = Vector::rotationVectorBetween(acc, up) * weight; // 误差 * 小权重
 	attitude = Quaternion::rotate(attitude, Quaternion::fromRotationVector(correction));
 }
 
@@ -106,7 +131,8 @@ void applyLevel() {
 		levelGyroBias = Vector(0, 0, 0);
 		return;
 	}
-	Vector up = Quaternion::rotateVector(Vector(0, 0, 1), attitude);
+	Vector up = Quaternion::rotateVector(Vector(0, 0, 1), attitude); // 世界 up 在机体系下
+	// up.z = cos(机体 Z 轴与世界 up 的夹角) = cos(倾角)，所以 acos(up.z) 就是倾角
 	float tilt = acos(std::clamp(up.z, -1.0f, 1.0f)); // 当前倾角
 	if (tilt < radians(0.1f)) return; // 已接近水平，无需修正
 	// 倾角越大修正越弱（levelMaxTilt 外为 0），避免大角度时干扰控制
@@ -117,7 +143,10 @@ void applyLevel() {
 	dynamicWeight *= stickGate;
 	Vector error = Vector::rotationVectorBetween(Vector(0, 0, 1), up); // 水平误差旋转矢量
 	attitude = Quaternion::rotate(attitude, Quaternion::fromRotationVector(error * dynamicWeight));
-	levelGyroBias += error * (levelBiasGain * stickGate); // 在线学习零偏
+	// 零偏学习：bias 是从陀螺读数里"减掉"的量，所以它必须朝 error 的反方向走
+	// （Mahony 型积分器 ḃ = -Ki·e）。写成 += 会让估计角速度离真值更远，
+	// 与拉平修正方向相反，形成正反馈。默认 gain=0，一旦启用必须先确认这一点。
+	levelGyroBias -= error * (levelBiasGain * stickGate); // 在线学习零偏
 	// 零偏限幅 ±3°，防止错误修正累积
 	float biasNorm = levelGyroBias.norm();
 	const float biasLimit = radians(3.0f);

@@ -31,6 +31,9 @@
 #include <stdbool.h>
 #include <math.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
 #include "vector.h"       // Vector：三维向量
 #include "quaternion.h"   // Quaternion：姿态四元数
 #include "lpf.h"          // LowPassFilter / KalmanFilter：滤波器
@@ -60,7 +63,7 @@ extern const float ONE_G;
 extern const int RAW, ACRO, STAB, ALTHOLD, AUTO;
 
 // ============================================================
-// 核心时间与状态（定义在 main.cpp，源自 CF-Drone.ino）
+// 核心时间与状态（定义在 main.cpp）
 // ============================================================
 extern float t;        // 当前步进时刻，单位秒（自启动以来的单调时间）
 extern float dt;       // 距上一步的时间差，单位秒
@@ -128,25 +131,34 @@ extern bool imuOK;            // IMU 是否初始化成功（false 时禁止解�
 extern Vector imuRotation;    // IMU 安装旋转（传感器坐标系 → 机体坐标系）
 extern Vector accBias;        // 加速度计零偏（m/s²）
 extern Vector accScale;       // 加速度计比例因子
-extern Vector gyroBias;       // 陀螺仪静态零偏（rad/s）
-// 陀螺仪逐轴零偏估计滤波器（定义在 imu.cpp，在线跟踪慢变零偏）
-extern KalmanFilter<float> gyroBiasFilterX;
-extern KalmanFilter<float> gyroBiasFilterY;
-extern KalmanFilter<float> gyroBiasFilterZ;
+extern Vector gyroBias;       // 陀螺仪静态零偏（rad/s，上电/CLI 标定得到）
+// 陀螺仪零偏在线微调量（rad/s）：仅在"未解锁 + 连续 1s 角速度低于阈值"时更新，
+// 用于跟踪温漂。绝不能用无条件低通跟踪角速度再相减——那等价于高通，会把真实
+// 转动当零偏吃掉（详见 imu.cpp 中 gyroBiasTrim 的历史教训注释）。
+extern Vector gyroBiasTrim;
 
-void setupIMU();              // 初始化 IMU（SPI + 配置 + 识别）
+void setupIMU();              // 初始化 IMU（SPI + 配置 + 识别 + 上电陀螺零偏标定）
 void configureIMU();          // 配置 IMU 并校验 WHO_AM_I
 void readIMU();               // 读一帧 IMU 数据并校准，写入全局 gyro/acc
-void calibrateGyroOnce();     // 陀螺仪一次性零偏标定
-void calibrateAccel();        // 加速度计标定（阻塞约 3s，需水平静止）
+void calibrateGyroOnce();     // 陀螺仪一次性零偏标定（阻塞约 1s，需静置）
+void calibrateAccel();        // 加速度计标定（仅水平静置，阻塞约 3s，现由 ca1 调用）
+void calibrateAccel6();       // 加速度计六面标定（交互式，6 面约 1 分钟，解 bias+scale，ca 调用）
 void calibrateAccelOnce();    // 加速度计标定（不等待 3s，供上电自动流程）
-void printIMUCalibration();   // 打印 IMU 标定值（零偏/比例）
+void resetGyroBiasTracker();  // 复位在线零偏微调（由控制任务执行，避免跨任务写多字结构）
+void setImuPlot(bool on);     // 开/关 IMU 串口调试绘图（VOFA+ FireWater，默认关闭；开启后地面 50Hz、解锁后 10Hz）
+bool getImuPlot();            // 查询 IMU 串口调试绘图开关状态
+void setImuTrace(bool on);    // 开/关 IMU 串口可读遥测（默认关闭，开启后 5Hz 一行）
+bool getImuTrace();           // 查询 IMU 串口可读遥测开关状态
+void printIMUCalibration();   // 打印 IMU 标定值（零偏/微调/比例）
 void printIMUInfo();          // 打印 IMU 状态与一帧原始读数
+void measureVibration(int seconds); // 振动自检（阻塞 N 秒），输出 4 行摘要并存入 /vib.txt
+const char* getVibReport();   // 最近一次振动自检的文本报告（供 GET /vib.txt）
 
 // ============================================================
 // 姿态估计（定义在 estimate.cpp）
 // ============================================================
-extern float accWeight;           // 加速度计对姿态的修正权重（很小）
+extern float accWeight;           // 加速度计对姿态的修正权重（落地/电机停时）
+extern float accWeightInFlight;   // 飞行中加速度计修正权重（更小，只消慢漂）
 extern float levelWeight;         // 水平修正权重（0 = 关闭）
 extern float levelMaxTilt;        // 水平修正允许的最大倾角
 extern float levelGateThreshold;  // 杆量门控阈值（杆量越大越不修正）
@@ -164,22 +176,23 @@ void estimateVelZ();   // 垂直速度估计
 // ============================================================
 // 遥控接收机（定义在 rc.cpp）
 // ============================================================
-extern int rcProtocol;        // 遥控协议（SBUS/CRSF）
-extern int rcBaud;            // 串口波特率
+extern int rcProtocol;        // 遥控协议（0=SBUS 已实现；1=CRSF 未实现，setupRC 会回退到 0）
+extern int rcBaud;            // 串口波特率（仅 CRSF 用；SBUS 固定 100000）
+extern int rcInverted;        // SBUS 反相开关（1=RX 内部取反，标准接收机需要）
 extern int rcTxPin;           // 发送引脚
 extern int rcRxPin;           // 接收引脚
 extern uint16_t channels[16]; // 原始通道值
 extern float controlTime;     // 最近一次收到遥控数据的时间（用于失控判断）
-extern float channelZero[16]; // 各通道零点
-extern float channelMax[16];  // 各通道满量程
-extern float rollChannel, pitchChannel, throttleChannel, yawChannel, modeChannel; // 通道映射
+extern float channelZero[16]; // 各通道中位（参数 RC_MID_*）
+extern float channelMax[16];  // 各通道满量程（参数 RC_MAX_*）；最小值按 2*mid-max 推导
+extern float rollChannel, pitchChannel, throttleChannel, yawChannel, modeChannel; // 归一化后的各通道
 
 void setupRC();               // 初始化遥控串口
-bool readRC();                // 读取一帧遥控数据
-void normalizeRC();           // 原始通道 → 归一化控制量
-void calibrateRC();           // 遥控标定
-void calibrateRCChannel(float *channel, uint16_t in[16], uint16_t out[16], const char *str);
-void printRCCalibration();    // 打印遥控标定值
+bool readRC();                // 读取并解析遥控数据（返回本次是否收到合法帧）
+void normalizeRC();           // 原始通道 → 归一化控制量（写入 controlRoll/Pitch/Yaw/Throttle/Mode）
+void calibrateRC();           // 遥控标定（10s 实测行程，需上锁状态）
+bool rcSignalOK();            // 是否有"活的"物理遥控信号（诊断用）
+void printRCCalibration();    // 打印遥控标定值与收帧统计
 
 // ============================================================
 // 电池（定义在 battery.cpp）
@@ -233,7 +246,9 @@ extern Vector attitudeTargetEuler; // 目标姿态欧拉角（供日志）
 void prepareLogData();  // 准备一帧日志数据
 void logData();         // 记录日志
 void printLogHeader();  // 打印日志表头
-void printLogData();    // 打印日志数据
+void printLogData();    // 打印日志数据（全部，环形顺序）
+void printLogTail(int rows); // 打印最近 rows 行（时间顺序，事故现场分析用）
+int  buildLogBrief(char* out, int cap, int rows); // 精简摘要文本（供网址 /log.txt 手机查看）
 
 // ============================================================
 // 参数系统（定义在 parameters.cpp）
@@ -251,9 +266,26 @@ void printParameters();  // 打印全部参数
 void resetParameters();  // 恢复默认参数
 
 // ============================================================
+// FreeRTOS 任务同步（定义在 application/freertos_demo.cpp，多任务架构的共享保护）
+// ============================================================
+// 保护"控制目标块"（attitudeTarget/ratesTarget/ratesExtra/thrustTarget/armed）：
+//   控制任务在 control() 全程持有，MAVLink SET_ATTITUDE_TARGET 写入前持有。
+//   其余单字长共享量（controlRoll 等 float、mode、batteryVoltage）为对齐 32bit
+//   访问，ESP32 上天然原子，不加锁（组间撕裂风险见 main.cpp 头注释）。
+extern SemaphoreHandle_t targetMutex;
+// pause() 置位期间，控制任务跳过 estimate/control/sendMotors（地面调试用，
+// 电机测试 mfr/mfl 等命令依赖此机制独占 PWM 输出）
+extern volatile bool controlPaused;
+// CLI reset 命令的"姿态复位请求"：通信任务只置标志，由控制任务在本任务内
+// 执行复位（attitude 四元数与陀螺零偏滤波器为多字结构，跨任务直写会撕裂）
+extern volatile bool attitudeResetRequested;
+
+// ============================================================
 // 命令行（定义在 cli.cpp）
 // ============================================================
 void print(const char* format, ...);        // 格式化输出（同时送 CLI/MAVLink/Web）
+void printNonBlocking(const char* format, ...); // 控制任务专用：UART 拥塞时丢日志，不阻塞
+bool consoleWriteNoBlock(const char* buf, int len); // 只写 UART0，空间不足整帧丢弃
 void pause(float duration);                 // 暂停控制环指定时长（地面调试用）
 void doCommand(const char* str, bool echo); // 执行一条命令
 void handleInput();                         // 处理串口输入
@@ -300,6 +332,7 @@ public:
 // ============================================================
 #if WIFI_ENABLED
 extern int wifiMode;        // WiFi 模式（AP/STA）
+extern int wifiApAuth;      // AP 加密方式：0=开放（无密码），1=WPA2-PSK
 extern int udpLocalPort;    // 本地 UDP 端口
 extern int udpRemotePort;   // 远端 UDP 端口
 
@@ -325,6 +358,12 @@ void mavlinkPrint(const char* str); // 通过 MAVLink 输出日志
 // 网页遥控（定义在 web_rc.cpp）
 // ============================================================
 #if WEB_RC_ENABLED
+// 网页遥控"在线"判定时长（ms）。web_rc.cpp 的 isWebRCEnabled() 与 safety.cpp 的
+// webRCLossFailsafe() 必须用同一个值：此前分别是 10000 / 8000，会出现
+// "保护已经触发下降、但在线标志仍为真"的重叠窗口，readWebRC() 每毫秒又把
+// webRCEnabled/useWebRC 拉回 true，把刚置好的失联状态冲掉。
+#define WEB_RC_ONLINE_TIMEOUT_MS 8000UL
+
 extern bool webRCEnabled;       // 网页遥控功能是否启用
 extern bool useWebRC;           // 当前是否正在使用网页遥控
 extern bool webRCUpdated;       // 网页遥控是否更新了数据

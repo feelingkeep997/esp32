@@ -12,7 +12,8 @@
 // 关键逻辑:
 //   - 遥控数据以 JSON 字符串手工解析（findJsonValue），不走 JSON 库；
 //   - 杆量经 死区 → 归一化 → 缩放 后写入全局 controlRoll/Pitch/Yaw/Throttle，
-//     并刷新 webRCLastUpdate；isWebRCEnabled() 以 10s 超时判断"遥控是否在线"；
+//     并刷新 webRCLastUpdate；isWebRCEnabled() 以 WEB_RC_ONLINE_TIMEOUT_MS(8s，
+//     与 safety.cpp 的失联保护共用) 判断"遥控是否在线"；
 //   - 按钮用位掩码 webRCButtons 表达，interpretWebRC()（control.cpp）处理上升沿；
 //   - 控制台日志写入环形缓冲 consoleBuf，命令进环形队列 consoleCmdQueue，
 //     由主循环的 processConsoleCommandQueue() 取出执行（避免在 HTTP 任务里跑控制逻辑）。
@@ -21,7 +22,8 @@
 //   输入：HTTP 请求（JSON body / query）；输出：HTTP 响应（HTML/JSON）+ 对全局控制量的写入。
 //
 // 重要参数:
-//   WEB_RC_TIMEOUT_MS(10000) 遥控在线超时；webRCStickScale(0.85)/webRCYawScale(0.68) 杆量缩放；
+//   WEB_RC_ONLINE_TIMEOUT_MS(8000，见 globals.h，与失联保护共用) 遥控在线超时；
+//   webRCStickScale(0.85)/webRCYawScale(0.68) 杆量缩放；
 //   stickDeadzone/throttleDeadzone(0.06)；CONSOLE_* 控制台缓冲与队列容量。
 //
 // 边界情况与潜在风险:
@@ -49,7 +51,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-#define WEB_RC_TIMEOUT_MS    10000
+// 在线判定超时统一取 globals.h 的 WEB_RC_ONLINE_TIMEOUT_MS，
+// 与 safety.cpp 的 webRCLossFailsafe() 共用同一阈值（详见 globals.h 注释）。
 
 bool webRCEnabled    = false;
 bool useWebRC        = false;
@@ -331,10 +334,11 @@ void setWebRCWarn(const char* msg) {
 	webRCWarnMsg[sizeof(webRCWarnMsg) - 1] = '\0';
 }
 
-// 网页遥控是否"在线"：最近 10 秒内收到过任何遥控/心跳报文。
+// 网页遥控是否"在线"：最近 WEB_RC_ONLINE_TIMEOUT_MS(8s) 内收到过任何遥控/心跳报文。
+// 该阈值与 safety.cpp 的 webRCLossFailsafe() 完全一致，保证"判定失联"与"触发下降"同时发生。
 // 注意：返回 true 不代表控制量一定有效（可能只是心跳），有效性由调用方结合场景判断。
 bool isWebRCEnabled() {
-	return webRCUpdated && (now_ms() - webRCLastUpdate < WEB_RC_TIMEOUT_MS);
+	return webRCUpdated && (now_ms() - webRCLastUpdate < WEB_RC_ONLINE_TIMEOUT_MS);
 }
 
 // 网页遥控是否正在实际接管控制（已启用开关 且 在线）
@@ -416,6 +420,14 @@ static esp_err_t handler_status(httpd_req_t *req) {
 }
 
 // HTTP handler: GET /console
+//
+// 【缓冲区安全】此处的 JSON 是手工拼装的，历史上出现过栈溢出：
+//   旧写法用 `pos += snprintf(json + pos, sizeof(json) - pos, ...)`，而 snprintf
+//   返回的是"若不截断本应写入的长度"，一旦截断 pos 就会超过 sizeof(json)；
+//   随后 `sizeof(json) - pos` 以 size_t 计算发生回绕，变成一个巨大的长度参数，
+//   下一次 snprintf 直接写穿栈（httpd 任务栈溢出 → 复位或更糟）。
+//   现在统一走 jsonPut/jsonPutStr 两个带钳位的追加函数：pos 永不超过 cap，
+//   且 cap = sizeof(json)-1 始终给结尾 '\0' 留位。
 static esp_err_t handler_console_get(httpd_req_t *req) {
 	// 高频控制台轮询不打日志，避免 getpeername 开销
 	char query[64] = "";
@@ -434,28 +446,43 @@ static esp_err_t handler_console_get(httpd_req_t *req) {
 	int sendTo = (consoleTotal < sendFrom + limit) ? consoleTotal : (sendFrom + limit);
 
 	char json[4096];
+	const int cap = (int)sizeof(json) - 1; // 预留 1 字节给结尾 '\0'
 	int pos = 0;
-	pos += snprintf(json + pos, sizeof(json) - pos, "{\"total\":%d,\"next\":%d,\"has_more\":%s,\"lines\":[",
+
+	// 追加单个字符：越界即丢弃（不会写穿缓冲区）
+	auto jsonPut = [&](char c) { if (pos < cap) json[pos++] = c; };
+	// 追加字符串：越界即截断
+	auto jsonPutStr = [&](const char* s) { while (*s && pos < cap) json[pos++] = *s++; };
+
+	char head[96];
+	snprintf(head, sizeof(head), "{\"total\":%d,\"next\":%d,\"has_more\":%s,\"lines\":[",
 		consoleTotal, sendTo, (sendTo < consoleTotal) ? "true" : "false");
+	jsonPutStr(head);
+
 	bool first = true;
 	for (int i = sendFrom; i < sendTo; i++) {
 		int idx = i % CONSOLE_LINES;
-		if (!first) { if (pos < (int)sizeof(json) - 2) json[pos++] = ','; }
+		if (!first) jsonPut(',');
 		first = false;
-		pos += snprintf(json + pos, sizeof(json) - pos, "\"");
-		// Escape JSON special chars
-		for (int c = 0; consoleBuf[idx][c] && pos < (int)sizeof(json) - 4; c++) {
+		jsonPut('"');
+		// 转义 JSON 特殊字符；留 2 字节余量，保证最长转义序列 "\\\\" 不会把
+		// 结尾的引号/中括号挤出缓冲区
+		for (int c = 0; consoleBuf[idx][c] && pos < cap - 2; c++) {
 			char ch = consoleBuf[idx][c];
-			if (ch == '\\') { json[pos++] = '\\'; json[pos++] = '\\'; }
-			else if (ch == '"') { json[pos++] = '\\'; json[pos++] = '"'; }
-			else if (ch == '\n') { json[pos++] = '\\'; json[pos++] = 'n'; }
-			else { json[pos++] = ch; }
+			if (ch == '\\')      { jsonPut('\\'); jsonPut('\\'); }
+			else if (ch == '"')  { jsonPut('\\'); jsonPut('"'); }
+			else if (ch == '\n') { jsonPut('\\'); jsonPut('n'); }
+			else if (ch == '\r') { jsonPut('\\'); jsonPut('r'); }
+			else if (ch == '\t') { jsonPut('\\'); jsonPut('t'); }
+			else if ((unsigned char)ch < 0x20) { /* 其余控制字符直接丢弃，避免产出非法 JSON */ }
+			else jsonPut(ch);
 		}
-		json[pos++] = '"';
+		jsonPut('"');
 	}
-	if (pos < (int)sizeof(json) - 2) json[pos++] = ']';
-	if (pos < (int)sizeof(json) - 1) json[pos++] = '}';
+	jsonPut(']');
+	jsonPut('}');
 	json[pos] = '\0';
+
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 	return ESP_OK;
@@ -488,6 +515,37 @@ static esp_err_t handler_console_cmd(httpd_req_t *req) {
 	}
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_send(req, "{\"ok\":1,\"queued\":1}", HTTPD_RESP_USE_STRLEN);
+	return ESP_OK;
+}
+
+// HTTP handler: GET /log.txt?n=40
+// 返回内存黑匣子的精简摘要（9 列、一行约 62 字符），专为手机截图设计：
+// 网页控制台在手机上不能滚动/复制，直接看这个纯文本页最省事。
+static esp_err_t handler_log_txt(httpd_req_t *req) {
+	char query[64] = "";
+	httpd_req_get_url_query_str(req, query, sizeof(query));
+	int n = 40;
+	char param[16];
+	if (httpd_query_key_value(query, "n", param, sizeof(param)) == ESP_OK) n = atoi(param);
+	if (n <= 0) n = 40;
+	if (n > 100) n = 100;
+
+	static char txt[8192];
+	int len = buildLogBrief(txt, (int)sizeof(txt), n);
+	httpd_resp_set_type(req, "text/plain; charset=utf-8");
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	httpd_resp_send(req, txt, len);
+	return ESP_OK;
+}
+
+// HTTP handler: GET /vib.txt
+// 返回最近一次 CLI `vib` 的振动自检报告（纯文本，4 行）。
+// 用途：手机上网页控制台不能复制/不便滚动，用 Safari 打开这个纯文本页
+// 就能正常滑动、长按全选复制或整页截图，方便把数据发出来。
+static esp_err_t handler_vib_txt(httpd_req_t *req) {
+	httpd_resp_set_type(req, "text/plain; charset=utf-8");
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	httpd_resp_send(req, getVibReport(), HTTPD_RESP_USE_STRLEN);
 	return ESP_OK;
 }
 
@@ -569,6 +627,8 @@ void setupWebRC() {
 	registerUri("status", "/web_rc/status", HTTP_GET, handler_status);
 	registerUri("console", "/console", HTTP_GET, handler_console_get);
 	registerUri("console cmd", "/console/cmd", HTTP_POST, handler_console_cmd);
+	registerUri("log txt", "/log.txt", HTTP_GET, handler_log_txt);
+	registerUri("vib txt", "/vib.txt", HTTP_GET, handler_vib_txt);
 	registerUri("console enable", "/console/enable", HTTP_POST, handler_console_enable);
 	registerUri("console disable", "/console/disable", HTTP_POST, handler_console_disable);
 	logEspResult("register 404 handler", httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, handler_not_found));

@@ -1,4 +1,4 @@
-# CF-Drone sdkconfig defaults
+# hhh-flight sdkconfig defaults
 # Target: ESP32 (classic, ESP32-D0WD, no external PSRAM)
 
 # Target chip

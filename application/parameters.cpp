@@ -69,6 +69,7 @@ static Parameter parameters[] = {
 	{"CTL_Y_RATE_P",  &yawRatePID.p},
 	{"CTL_Y_RATE_I",  &yawRatePID.i},
 	{"CTL_Y_RATE_D",  &yawRatePID.d},
+	{"CTL_Y_RATE_WU", &yawRatePID.windup},
 
 	{"CTL_R_P",  &rollPID.p},
 	{"CTL_R_I",  &rollPID.i},
@@ -114,9 +115,13 @@ static Parameter parameters[] = {
 	{"IMU_ACC_SCALE_Y", &accScale.y},
 	{"IMU_ACC_SCALE_Z", &accScale.z},
 
-	{"EST_ACC_WEIGHT",   &accWeight},
+	{"EST_ACC_WEIGHT",   &accWeight},        // 落地/电机停时的 acc 修正权重
+	{"EST_ACC_WEIGHT_FLT", &accWeightInFlight}, // 飞行中的 acc 修正权重（默认 0.0005，0=关闭）
+	                                         // 0 时飞行中姿态=纯陀螺积分，会持续漂移/侧偏
 	{"EST_RATES_LPF_A",  &ratesFilter.alpha},
 	{"EST_LVL_GATE_THR", &levelGateThreshold},
+	{"EST_LVL_WEIGHT",   &levelWeight},   // 飞行中水平修正权重（默认 0.002，0=关闭；为 0 时电机转起
+	                                      // 来后姿态纯陀螺积分，漂移无界，见 estimate.cpp 说明）
 	{"EST_LVL_BIAS_GAIN",&levelBiasGain},
 
 	{"MOT_PIN_FL", &motorPins[MOTOR_FRONT_LEFT],  setupMotors},
@@ -133,14 +138,19 @@ static Parameter parameters[] = {
 	{"MOT_THR_MIN", &motThrMin},
 	{"MOT_THR_MAX", &motThrMax},
 
-	{"RC_ZERO_0", &channelZero[0]},
-	{"RC_ZERO_1", &channelZero[1]},
-	{"RC_ZERO_2", &channelZero[2]},
-	{"RC_ZERO_3", &channelZero[3]},
-	{"RC_ZERO_4", &channelZero[4]},
-	{"RC_ZERO_5", &channelZero[5]},
-	{"RC_ZERO_6", &channelZero[6]},
-	{"RC_ZERO_7", &channelZero[7]},
+	// ===== 遥控通道标定 =====
+	// RC_MID_* = 通道中位（摇杆回中时的原始值），RC_MAX_* = 通道最大行程。
+	// 最小值由 rc.cpp 按对称行程推导（2*mid - max），不单独存参数。
+	// 实测标定请用 CLI `cr`；参数名从旧的 RC_ZERO_* 改为 RC_MID_*，
+	// 一是语义更准（它是中位不是零点），二是让 NVS 里残留的占位值 999 自动失效。
+	{"RC_MID_0", &channelZero[0]},
+	{"RC_MID_1", &channelZero[1]},
+	{"RC_MID_2", &channelZero[2]},
+	{"RC_MID_3", &channelZero[3]},
+	{"RC_MID_4", &channelZero[4]},
+	{"RC_MID_5", &channelZero[5]},
+	{"RC_MID_6", &channelZero[6]},
+	{"RC_MID_7", &channelZero[7]},
 	{"RC_MAX_0",  &channelMax[0]},
 	{"RC_MAX_1",  &channelMax[1]},
 	{"RC_MAX_2",  &channelMax[2]},
@@ -150,19 +160,23 @@ static Parameter parameters[] = {
 	{"RC_MAX_6",  &channelMax[6]},
 	{"RC_MAX_7",  &channelMax[7]},
 
-	{"RC_ROLL",     &rollChannel},
-	{"RC_PITCH",    &pitchChannel},
-	{"RC_THROTTLE", &throttleChannel},
-	{"RC_YAW",      &yawChannel},
-	{"RC_MODE",     &modeChannel},
+	// 注意：这里**不再**注册 RC_ROLL / RC_PITCH / RC_THROTTLE / RC_YAW / RC_MODE。
+	// 那五个变量是 normalizeRC() 每个遥控帧都会覆盖的"实时遥测值"，不是可调参数。
+	// 一旦物理遥控接通，它们的值每帧都在变，syncParameters() 的"值 != 缓存就写 NVS"
+	// 逻辑会以 1Hz 持续擦写 flash —— ESP32 的 NVS 页擦写寿命有限，等于慢性损坏。
+	// 需要看杆量请用 CLI `rc`（打印的是 controlRoll/... 而非这五个中间量）。
 
 	{"RC_RX_PIN",   &rcRxPin},
 	{"RC_PROTOCOL", &rcProtocol},
 	{"RC_TX_PIN",   &rcTxPin},
 	{"RC_BAUD",     &rcBaud},
+	{"RC_INVERTED", &rcInverted},
+	// 注：以上 RC 串口参数没有回调，改完需要 reboot 才生效（重复调用 setupRC 会
+	//     因 uart_driver_install 已装过而失败，不如明确要求重启）。
 
 #if WIFI_ENABLED
 	{"WIFI_MODE",     &wifiMode},
+	{"WIFI_AP_AUTH",  &wifiApAuth},   // 0=开放（无密码） 1=WPA2-PSK；改完需 reboot
 	{"WIFI_LOC_PORT", &udpLocalPort},
 	{"WIFI_REM_PORT", &udpRemotePort},
 
@@ -248,6 +262,8 @@ void syncParameters() {
 	static Rate rate(1);
 	if (!rate) return;
 	if (motorsActive()) return; // 飞行中不写 flash
+	if (armed) return;          // 已解锁（含推油前的 idle 段）同样不写：nvs_commit 会短暂
+	                            // 关闭双核 flash cache，控制环会丢周期；等 disarm 后再落盘
 
 	for (auto &parameter : parameters) {
 		if (parameter.getValue() == parameter.cache) continue;
