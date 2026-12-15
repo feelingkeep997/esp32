@@ -8,7 +8,7 @@
 //   全部在 control.cpp 中构造，增益可由参数系统（CTL_*_P/I/D）在线改写。
 //
 // 关键逻辑:
-//   dt 由全局时间基准 t 与上一次调用时刻 prevTime 之差得到；
+//   dt 直接取全局 dt（由 time.cpp 的 step() 用 int64 微秒差算出，每个控制周期更新一次）；
 //   仅在 0 < dt < dtMax 时才做积分与微分（异常 dt 视为一次断点，清零 I/D 防爆），
 //   输出 = p*error + clamp(i*integral, ±windup) + d*derivative。
 //   I 项为双重抗饱和：积分"本体"先按 ±windup/|i| 限幅，输出贡献再按 ±windup 限幅。
@@ -28,10 +28,13 @@
 //   dtMax     单步允许的最大时间间隔（s），默认 0.1；超过则认为控制断流并复位 I/D。
 //
 // 边界处理与注意事项:
-//   - 依赖全局 t（外部时钟），必须保证每个控制周期都调用 update()；否则 dt 累积过大会
-//     触发 dt <= 0 || dt >= dtMax 分支，清零 I/D 并复位微分滤波器。
-//   - reset() 把 prevTime/prevError/prevMeasurement 置 NAN，下一帧 dt 为 NAN，会再次走
-//     复位分支，属于刻意设计（保证复位后第一帧不产生 I/D 冲击）。
+//   - 依赖全局 dt（外部时钟，time.cpp 的 step() 每周期推进），必须保证每个控制周期
+//     只调用一次 update()；同一周期调两次会让第二次拿到 dt=0，走清理分支把 D 项吃掉。
+//   - 若某周期没有调用 update()（例如 controlAttitude 在未解锁时提前返回），
+//     恢复调用时用的是"当前这一帧的 dt"，不会像旧实现那样靠 dt >= dtMax 自动清积分；
+//     因此切换状态时必须显式 reset()（control.cpp 在 armed 边沿已统一 reset 全部 PID）。
+//   - reset() 把 prevError/prevMeasurement/prevTime 置 NAN，integral 与微分量清零：
+//     下一帧 D 项不出（prevError 为 NAN → dInput=0），I 项从 0 重新累积，不复用旧状态。
 //   - 微分项对噪声敏感，故默认经 lpf 平滑；若把 dAlpha 设为 1 需自行确保输入干净。
 //   - measurement 必须与 error 同单位、同正方向（内环传角速率 rad/s，不能误传角度）；
 //     传错单位不会崩溃，但 D 项会按错误量纲工作。measurement 传 NAN 即退回原行为。
@@ -45,8 +48,16 @@
 #include "lpf.h"
 #include "cf_math.h"
 
-// 全局时间基准（定义在 time.cpp，由 step() 每个控制周期推进）
-extern float t;
+// 全局时间基准（定义在 time.cpp / main.cpp，由 step() 每个控制周期推进）。
+// 这里刻意只 extern 声明这两个 float，不 include globals.h —— globals.h 本身要包含
+// 本文件（为了 PID 类型），反向包含会形成循环依赖。
+extern float t;   // 绝对时刻（s）。PID 已不再用它算 dt，保留声明是给调用方与日志用。
+// 本控制周期时长（s）。**PID 的 dt 一律取它**：
+// 旧写法 `t - prevTime` 在 float 绝对时间上做差，t 约 4.5 小时后 ulp≈1.95ms > 1ms 控制周期，
+// 差值会频繁变成 0，于是 dt > 0 判定失败、走 else 分支把 integral 清零并用掉一次 D 项，
+// 表现为长时间运行后积分"学不进去"、姿态越来越飘。全局 dt 由 time.cpp 用 int64 微秒差算出，
+// 分辨率恒定 1us，跑多久都不退化。
+extern float dt;
 
 class PID {
 public:
@@ -79,14 +90,18 @@ public:
 		}
 
 		const float windupLimit = std::isfinite(windup) ? std::max(windup, 0.0f) : 0.0f;
-		float dt = t - prevTime; // 与上次调用的时间差
+		// 本周期时长取全局 dt（由 time.cpp 用 int64 微秒差算出）：
+		// 每个 PID 每控制周期只 update() 一次，全局 dt 就是本次调用对应的周期长度，
+		// 且不会像 `t - prevTime` 那样在长时间运行后因 float 精度退化被算成 0。
+		// 注意变量名不能再用 dt，否则会遮蔽全局 dt（下面全程用 stepDt）。
+		const float stepDt = dt;
 
-		if (dt > 0 && dt < dtMax) {
+		if (stepDt > 0 && stepDt < dtMax) {
 			// I：累积后对"本体"限幅（输出 clamp 只压贡献，本体无界会延长退饱和时间）
 			// freezeIntegral=true（上一帧执行机构已饱和）时跳过累加，只保留当前值，
 			// 退饱和后再继续积分 —— 这就是条件积分式抗饱和。
 			if (!freezeIntegral) {
-				integral += error * dt;                              // 累积积分
+				integral += error * stepDt;                          // 累积积分
 				float integralLimit = (i != 0) ? windupLimit / std::fabs(i) : 0;
 				integral = std::clamp(integral, -integralLimit, integralLimit);
 			}
@@ -99,9 +114,11 @@ public:
 			} else {
 				dInput = std::isfinite(prevError) ? error - prevError : 0;
 			}
-			derivative = lpf.update(dInput / dt);                    // 求微分并低通
+			derivative = lpf.update(dInput / stepDt);                // 求微分并低通
 		} else {
-			// 首次调用（prevTime=NAN）或时间异常跳变：本帧不做 I/D，避免数值爆炸
+			// dt 为 0（同一周期内重复调用 / 控制环被暂停）或超过 dtMax（断流）：
+			// 本帧不做 I/D，避免数值爆炸。断流后 integral 清零是有意的——
+			// 停机那段时间累积出来的积分不该在恢复的瞬间全部打进电机。
 			integral = 0;
 			derivative = 0;
 			lpf.reset(); // 同时丢弃断流前的滤波状态，恢复后不复用旧微分
@@ -109,7 +126,7 @@ public:
 
 		prevError = error;
 		prevMeasurement = measurement;
-		prevTime = t;
+		prevTime = t; // 仅作记录（调试/后续扩展用），已不参与 dt 计算
 
 		return p * error + std::clamp(i * integral, -windupLimit, windupLimit) + d * derivative;
 	}
@@ -127,5 +144,5 @@ public:
 private:
 	float prevError = NAN;       // 上一次误差（首次为 NAN，用于识别"首帧"）
 	float prevMeasurement = NAN; // 上一次测量值（仅 D-on-measurement 路径使用）
-	float prevTime = NAN;        // 上一次调用时间（首次为 NAN）
+	float prevTime = NAN;        // 上一次调用时刻（s），仅供记录/调试；dt 已改为取全局 dt
 };

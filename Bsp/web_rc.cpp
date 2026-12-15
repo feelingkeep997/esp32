@@ -11,9 +11,11 @@
 //
 // 关键逻辑:
 //   - 遥控数据以 JSON 字符串手工解析（findJsonValue），不走 JSON 库；
-//   - 杆量经 死区 → 归一化 → 缩放 后写入全局 controlRoll/Pitch/Yaw/Throttle，
-//     并刷新 webRCLastUpdate；isWebRCEnabled() 以 WEB_RC_ONLINE_TIMEOUT_MS(8s，
-//     与 safety.cpp 的失联保护共用) 判断"遥控是否在线"；
+//   - 杆量经 死区 → 归一化 → 缩放 后写入**暂存量** webRCRoll/Pitch/Yaw/Throttle，
+//     并刷新 webRCLastUpdate；最终是否生效由 control.cpp 的 selectControlSource()
+//     按 物理 > 网页 > MAVLink 仲裁（本文件不再直接写 controlRoll 等）；
+//     isWebRCEnabled() 以 WEB_RC_ONLINE_TIMEOUT_MS(3s，与 safety.cpp 的失联保护共用)
+//     判断"遥控是否在线"；
 //   - 按钮用位掩码 webRCButtons 表达，interpretWebRC()（control.cpp）处理上升沿；
 //   - 控制台日志写入环形缓冲 consoleBuf，命令进环形队列 consoleCmdQueue，
 //     由主循环的 processConsoleCommandQueue() 取出执行（避免在 HTTP 任务里跑控制逻辑）。
@@ -22,13 +24,13 @@
 //   输入：HTTP 请求（JSON body / query）；输出：HTTP 响应（HTML/JSON）+ 对全局控制量的写入。
 //
 // 重要参数:
-//   WEB_RC_ONLINE_TIMEOUT_MS(8000，见 globals.h，与失联保护共用) 遥控在线超时；
+//   WEB_RC_ONLINE_TIMEOUT_MS(3000，见 globals.h，与失联保护共用) 遥控在线超时；
 //   webRCStickScale(0.85)/webRCYawScale(0.68) 杆量缩放；
 //   stickDeadzone/throttleDeadzone(0.06)；CONSOLE_* 控制台缓冲与队列容量。
 //
 // 边界情况与潜在风险:
 //   - JSON 解析是"字符串查找 + atof"，格式稍有偏差就会解析失败或得到 0（非严格校验）；
-//   - HTTP 任务与主控制循环在不同任务中并发访问全局变量（controlRoll 等），
+//   - HTTP 任务与主控制循环在不同任务中并发访问全局变量（webRC* / webRCLastUpdate），
 //     无锁保护，属"最后写入者生效"，极端时序下可能出现半新半旧的一帧；
 //   - 未做任何鉴权：同一热点内任何设备都能发指令，仅适合本地调试/演示场景；
 //   - max_open_sockets=4 且超时被调小，并发请求多时可能拒绝连接（已启用 LRU 回收）；
@@ -54,15 +56,18 @@
 // 在线判定超时统一取 globals.h 的 WEB_RC_ONLINE_TIMEOUT_MS，
 // 与 safety.cpp 的 webRCLossFailsafe() 共用同一阈值（详见 globals.h 注释）。
 
-bool webRCEnabled    = false;
-bool useWebRC        = false;
+bool webRCEnabled    = false; // 功能是否启用（不是"在线"！在线看 isWebRCEnabled()，见 globals.h 语义表）
+bool useWebRC        = false; // 是否曾经接管过（不是"在线"！）
 bool webRCUpdated    = false;
 bool webConsoleEnabled = false;
 char webRCWarnMsg[64] = "";
 uint16_t webRCButtons    = 0;
 unsigned long webRCLastUpdate = 0;
 
+// 网页遥控暂存输入（已归一化：三轴 [-1,1]、油门 [0,1]）。
+// 只有 control.cpp 的 selectControlSource() 会读它们并写进 controlRoll 等。
 float webRCRoll     = 0.0f;
+
 float webRCPitch    = 0.0f;
 float webRCYaw      = 0.0f;
 float webRCThrottle = 0.0f;
@@ -244,30 +249,34 @@ static float processThrottle(float raw) {
 
 // 处理一条遥控 JSON 报文并更新控制量。
 // 输入：roll/pitch/yaw（原始 -100~100）、throttle（原始 -100~100）、buttons（按钮位掩码）
-// 处理链：油门 死区+缩放 → 各轴 死区+归一化+缩放 → 写入全局控制量
-// 副作用：更新 webRCThrottle/Roll/Pitch/Yaw/Buttons、webRCLastUpdate、webRCUpdated，
-//         并写 controlRoll/Pitch/Yaw/Throttle、controlMode(NAN)、controlTime。
+// 处理链：油门 死区+缩放 → 各轴 死区+归一化+缩放 → 写入**暂存量** webRC*
+// 副作用：更新 webRCRoll/Pitch/Yaw/Throttle/Buttons、webRCLastUpdate、webRCUpdated，
+//         以及 controlMode(NAN)、controlTime。
+// 注意：**不再直接写** controlRoll/Pitch/Yaw/Throttle —— 那会让网页遥控与物理遥控、
+//       MAVLink 互相踩杆量（谁最后写谁生效）。control.cpp 的 selectControlSource()
+//       按 物理 > 网页 > MAVLink 的优先级仲裁，本函数只负责把最新杆量放进暂存区。
 static void setWebRCInput(float roll, float pitch, float yaw, float throttle, uint16_t buttons) {
 	float pThrottle = processThrottle(throttle);
 	float pYaw      = processAxis(yaw,   lastValidYaw);
 	float pPitch    = processAxis(pitch, lastValidPitch);
 	float pRoll     = processAxis(roll,  lastValidRoll);
 
-	webRCThrottle = pThrottle;
-	webRCYaw      = pYaw;
-	webRCPitch    = pPitch;
-	webRCRoll     = pRoll;
+	// 缩放并钳位到飞控输入范围后写暂存：横滚/俯仰用 STICK_MAX，偏航另有缩放。
+	// 语义统一为"已归一化"：三轴 [-1,1]、油门 [0,1]，与 phys* 完全一致，
+	// 仲裁时可以直接赋值，不必再关心各源自己的量纲。
+	webRCRoll     = std::clamp(pRoll  * webRCStickScale / STICK_MAX, -1.0f, 1.0f);
+	webRCPitch    = std::clamp(pPitch * webRCStickScale / STICK_MAX, -1.0f, 1.0f);
+	webRCYaw      = std::clamp(pYaw   * webRCYawScale   / STICK_MAX, -1.0f, 1.0f);
+	webRCThrottle = pThrottle / THROTTLE_MAX;
 	webRCButtons  = buttons;
 	webRCLastUpdate = now_ms();
 	webRCUpdated  = true;
 
-	// 缩放并钳位到飞控输入范围：横滚/俯仰用 STICK_MAX，偏航另有缩放
-	controlRoll     = std::clamp(pRoll  * webRCStickScale / STICK_MAX, -1.0f, 1.0f);
-	controlPitch    = std::clamp(pPitch * webRCStickScale / STICK_MAX, -1.0f, 1.0f);
-	controlYaw      = std::clamp(pYaw   * webRCYawScale   / STICK_MAX, -1.0f, 1.0f);
-	controlThrottle = pThrottle / THROTTLE_MAX;
-	controlMode     = NAN; // 网页遥控不提供模式通道，置 NAN 交由按钮切换
-	controlTime     = t;
+	// 【不要在这里写 controlMode / controlTime】它们改造后是**仲裁的输出**，
+	// 只有 control.cpp 的 selectControlSource() 能写。本源一旦每帧刷新 controlTime：
+	//   - 物理遥控的失联判定（t - controlTime > rcLossTimeout）会因为被别人刷新而永远不成立；
+	//   - controlMode 被写 NAN 会让物理遥控的模式开关彻底失效。
+	// 本函数只负责把"最新杆量 + 最近更新时刻"放进暂存区（webRC* / webRCLastUpdate）。
 }
 
 static const char* findJsonValue(const char* json, const char* key) {
@@ -326,6 +335,13 @@ static bool handleJSONProtocol(const char* body) {
 			webRCUpdated = true;
 			break;
 	}
+
+	// 收到任何网页遥控报文（杆量 / 按钮 / 心跳）都视为"链路活着、且要接管"：
+	// 失联保护触发时会把两个标志清掉，这里负责在重新连上后恢复，
+	// 否则一旦失联过就再也不能用网页遥控飞行（必须重启）。
+	// 放在 switch 之后统一处理，避免三个 case 各写一遍走样。
+	webRCEnabled = true; // 功能启用（失联保护置 false 后，收到数据即恢复）
+	useWebRC = true;     // 曾经接管过 → isUsingWebRC() = useWebRC && isWebRCEnabled()
 	return true;
 }
 
@@ -334,7 +350,7 @@ void setWebRCWarn(const char* msg) {
 	webRCWarnMsg[sizeof(webRCWarnMsg) - 1] = '\0';
 }
 
-// 网页遥控是否"在线"：最近 WEB_RC_ONLINE_TIMEOUT_MS(8s) 内收到过任何遥控/心跳报文。
+// 网页遥控是否"在线"：最近 WEB_RC_ONLINE_TIMEOUT_MS(3s) 内收到过任何遥控/心跳报文。
 // 该阈值与 safety.cpp 的 webRCLossFailsafe() 完全一致，保证"判定失联"与"触发下降"同时发生。
 // 注意：返回 true 不代表控制量一定有效（可能只是心跳），有效性由调用方结合场景判断。
 bool isWebRCEnabled() {
@@ -409,8 +425,9 @@ static esp_err_t handler_status(httpd_req_t *req) {
 	float vbat = readBatteryVoltage();
 	if (isnan(vbat) || vbat < 0.0f) vbat = 0.0f;
 	char json[384];
+	// 杆量已归一化（三轴 -1~1、油门 0~1），用 %.2f 输出，与 phys* 语义一致
 	snprintf(json, sizeof(json),
-		"{\"enabled\":%s,\"active\":%s,\"voltage\":%.2f,\"throttle\":%.1f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f}",
+		"{\"enabled\":%s,\"active\":%s,\"voltage\":%.2f,\"throttle\":%.2f,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f}",
 		isWebRCEnabled() ? "true" : "false",
 		isUsingWebRC()   ? "true" : "false",
 		vbat, webRCThrottle, webRCRoll, webRCPitch, webRCYaw);
@@ -491,6 +508,13 @@ static esp_err_t handler_console_get(httpd_req_t *req) {
 // HTTP handler: POST /console/cmd
 static esp_err_t handler_console_cmd(httpd_req_t *req) {
 	logHttpRequest(req, "console-cmd");
+	// 控制台未开启时拒绝执行命令。这个端点背后是完整的 doCommand()（arm/reboot/preset 全在里面），
+	// 不能因为网页没打开控制台就照样执行——否则 webConsoleEnabled 只是个"是否回显"的开关。
+	// 真正的安全边界仍是 WiFi 密码（WIFI_AP_AUTH），这里是第二层。
+	if (!webConsoleEnabled) {
+		httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "{\"ok\":0,\"e\":\"console disabled\"}");
+		return ESP_FAIL;
+	}
 	char body[CONSOLE_CMD_LEN + 32];
 	int received = httpd_req_recv(req, body, sizeof(body) - 1);
 	if (received <= 0) {
@@ -634,15 +658,21 @@ void setupWebRC() {
 	logEspResult("register 404 handler", httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, handler_not_found));
 
 	print("✓ Web RC 已启动，访问地址: http://192.168.4.1\n");
+	// 功能已编译进来并成功启动 → 视为"启用"。注意 webRCEnabled 表示**功能启用**，
+	// 不表示"在线"（在线与否一律由 isWebRCEnabled() 按心跳时间戳实时计算）。
+	// useWebRC 仍为 false：此刻还没有收到过任何网页遥控数据，谈不上接管。
+	webRCEnabled = true;
 }
 
 void readWebRC() {
-	// esp_http_server handles requests asynchronously
-	if (isWebRCEnabled()) {
-		webRCEnabled = useWebRC = true;
-	} else {
-		webRCEnabled = useWebRC = false;
-	}
+	// 【空实现是有意的，不要往里加"同步在线标志"的逻辑】
+	// 本函数原本每 1ms 把 webRCEnabled / useWebRC 同步成 isWebRCEnabled()（"当前是否在线"）。
+	// 后果：心跳超时那一瞬间它先把 webRCEnabled 清成 false，紧接着 safety.cpp 的
+	// webRCLossFailsafe() 因为 `if (!webRCEnabled) return;` 直接返回 —— 失联保护永远进不去，
+	// 飞机按最后杆量盲飞（原 bug 的翻版，只是把 8s 换成 3s）。
+	// 现在语义分开：webRCEnabled = "功能启用"、useWebRC = "是否曾接管过"、
+	// isWebRCEnabled() = "当前是否在线（纯计算，无副作用）"。
+	// esp_http_server 本身异步处理请求，这里没有任何事需要做。
 }
 
 #else

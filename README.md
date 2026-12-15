@@ -37,7 +37,9 @@ hhh-flight/
 │   ├── cf_common.cpp / cf_math.h
 │   ├── cli.cpp                 # 命令行接口
 │   ├── log.cpp                 # 数据日志
-│   ├── mavlink.cpp / mavlink_compat.h   # MAVLink 协议
+│   ├── mavlink.cpp               # MAVLink 应用层（官方 v2 库之上）
+│   ├── mavlink/                  # 官方 MAVLink c_library_v2（git clone，勿手改）
+│   ├── mavlink_compat.h          # 【已废弃】旧手写 v1 实现，仅留作对照
 │   └── time.cpp / util.cpp     # 时间与工具函数
 ├── docs/                       # 设计文档与仿真页面
 ├── CMakeLists.txt              # 顶层构建配置（注册各层为组件）

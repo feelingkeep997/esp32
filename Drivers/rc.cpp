@@ -2,9 +2,9 @@
 // rc.cpp —— 遥控接收机（SBUS，串口）
 //
 // 职责:
-//   从 UART 读取遥控接收机的串口数据，解析出各通道原始值，并归一化成飞控使用的
-//   controlRoll/Pitch/Yaw/Throttle/Mode（[-1,1] / [0,1]），同时刷新 controlTime
-//   供"遥控丢失保护"判断。
+//   从 UART 读取遥控接收机的串口数据，解析出各通道原始值，并归一化后写入**暂存量**
+//   physRoll/Pitch/Yaw/Throttle/Mode（[-1,1] / [0,1]）与时间戳 physRCLastUpdate；
+//   由 control.cpp 的 selectControlSource() 仲裁后才决定是否把这些值交给 controlRoll 等。
 //
 // 关键逻辑:
 //   - setupRC() 安装 UART 并按 SBUS 物理层配置：100000 baud / 8 数据位 / 偶校验 /
@@ -18,7 +18,7 @@
 //
 // 输入/输出:
 //   输入：UART（引脚 BOARD_RC_RX_PIN / rcRxPin）。
-//   输出：channels[16]、controlRoll/Pitch/Yaw/Throttle/Mode、controlTime。
+//   输出：channels[16]、physRoll/Pitch/Yaw/Throttle/Mode、physRCLastUpdate。
 //
 // 重要参数:
 //   rcProtocol(0=SBUS；1=CRSF 未实现，setupRC 会强制回退到 0 并告警)
@@ -28,10 +28,12 @@
 //     最小值按对称行程推导为 2*mid - max，由 calibrateRC() 实测写入
 //
 // 控制权归属（重要）:
-//   物理遥控与网页遥控都会写 controlRoll/Pitch/Yaw/Throttle。规则是
-//   **"只要有合法的物理遥控帧，物理遥控就是主控"**——遥控器在手边、延迟最低、
-//   失联可被 rcLossFailsafe 捕获，比浏览器可靠得多。想用网页遥控飞行，
-//   请关闭/不绑定发射机。两路同时在线时会打印一次提示。
+//   物理遥控 / 网页遥控 / MAVLink 三路都会产生杆量，但**只有 control.cpp 的
+//   selectControlSource() 能写 controlRoll/Pitch/Yaw/Throttle/Mode/controlTime**。
+//   优先级固定为 物理 > 网页 > MAVLink：物理遥控延迟最低、失联可被 SBUS 的
+//   failsafe 标志位捕获，是最可靠的源；网页遥控依赖 WiFi；MAVLink 的
+//   MANUAL_CONTROL 一般来自地面站摇杆映射，延迟与丢包最不可控。
+//   本文件只负责把物理遥控最新一帧写进 phys* 与 physRCLastUpdate，不参与仲裁。
 //
 // 边界情况与潜在风险:
 //   - 收到的帧若标志位带 failsafe/frame_lost，或前 4 个通道超出 11bit 合理量程，
@@ -92,6 +94,12 @@ int rcTxPin = -1;
 int rcRxPin = BOARD_RC_RX_PIN;
 uint16_t channels[16];
 float controlTime = 0;
+// 物理遥控的暂存输入（控制源仲裁用，见 control.cpp 的 selectControlSource()）。
+// normalizeRC() 只写这五个 + physRCLastUpdate，不再直接写 controlRoll/Pitch/Yaw/Throttle：
+// 三路输入各写各的暂存区、由仲裁统一决定谁生效，才不会出现"谁最后写谁算"。
+float physRoll = 0.0f, physPitch = 0.0f, physYaw = 0.0f, physThrottle = 0.0f;
+float physRCMode = NAN;          // 模式通道（接收机没接则为 NAN，仲裁时原样写回 controlMode）
+float physRCLastUpdate = 0.0f;   // 最近一次合法帧的时刻（s），0 = 从未收到
 // 通道中位 / 最大值。最小值按对称行程推导为 2*mid - max（见 channelRange）。
 // 默认给 SBUS 标准量程；实测标定请用 CLI `cr`。
 float channelZero[16] = {
@@ -109,7 +117,6 @@ static bool rcInitialized = false;
 static bool rcCalibrating = false;   // 标定期间不写控制量
 static uint32_t rcGoodFrames = 0;    // 累计合法帧数（诊断用）
 static uint32_t rcBadFrames = 0;     // 累计丢弃帧数（同步失败/标志位异常/量程异常）
-static bool rcDualSourceWarned = false; // "物理遥控与网页遥控同时在线"只提示一次
 
 // SBUS 状态机：定长收帧
 static uint8_t sbusFrame[SBUS_FRAME_LEN];
@@ -262,32 +269,24 @@ bool readRC() {
 		sbusIdx = 0; // 一帧收齐，无论成功与否都回到同步态
 		if (sbusHandleFrame(sbusFrame)) {
 			rcGoodFrames++;
-			normalizeRC(); // 内部会刷新 controlTime
+			normalizeRC(); // 内部刷新 phys* 暂存量与 physRCLastUpdate
 			gotFrame = true;
 		} else {
 			rcBadFrames++;
 		}
 	}
 
-	// 物理遥控与网页遥控同时在线：物理遥控优先（见文件头"控制权归属"），提示一次即可。
-	// 注意复位条件用 rcSignalOK() 而不是 "!gotFrame"：SBUS 只有约 70Hz 而本函数跑 1kHz，
-	// 绝大多数调用本来就拿不到帧，用 !gotFrame 会让提示每秒刷十几遍。
-#if WEB_RC_ENABLED
-	if (gotFrame) {
-		if (!rcDualSourceWarned && isUsingWebRC()) {
-			rcDualSourceWarned = true;
-			print("提示: 物理遥控与网页遥控同时在线，已切换为物理遥控主控\n");
-		}
-	} else if (!rcSignalOK()) {
-		rcDualSourceWarned = false; // 物理遥控真正掉线后，才允许下次重新提示
-	}
-#endif
+	// 早期版本在这里打印"物理遥控与网页遥控同时在线，已切换为物理遥控主控"，
+	// 但当时**没有任何实际仲裁**——三路输入各自直接写 control*，谁最后写谁生效，
+	// 打印只是在自我安慰。现在真正的仲裁在 control.cpp 的 selectControlSource()
+	// （优先级 物理 > 网页 > MAVLink，切换时打印一次），本函数不再重复提示。
 
 	return gotFrame;
 }
 
-// 把 channels[] 原始值按标定值归一化成飞控控制量，并刷新 controlTime。
+// 把 channels[] 原始值按标定值归一化成**物理遥控暂存量**（phys*），并刷新 physRCLastUpdate。
 // 映射：roll/pitch/yaw → [-1,1]（两段式，以中位为界）；throttle → [0,1]；mode → [0,1]。
+// 注意：本函数不再写 controlRoll 等，是否生效由 control.cpp 的仲裁决定（见文件头）。
 //
 // 注意 mode 通道映射到 [0,1] 而不是旧版的 [0,2]：interpretControls() 用
 //   controlMode < 0.25 / <= 0.75 / > 0.75 三档判断，取值域必须是 [0,1]。
@@ -321,14 +320,15 @@ void normalizeRC() {
 		modeChannel = NAN;
 	}
 
-	// 写入飞控控制量（物理遥控为主控，见文件头）
-	controlRoll = rollChannel;
-	controlPitch = pitchChannel;
-	controlYaw = yawChannel;
-	controlThrottle = throttleChannel;
-	controlMode = modeChannel;
-
-	controlTime = t; // 记录最近一次收到合法遥控数据的时间（供丢失保护判断）
+	// 写入**暂存**输入，不直接写 controlRoll 等：
+	// 真正写 control* 的是 control.cpp 的 selectControlSource()（优先级 物理 > 网页 > MAVLink）。
+	// 这里只需保证本函数一被调用，物理遥控的那份数据就是最新的。
+	physRoll     = rollChannel;
+	physPitch    = pitchChannel;
+	physYaw      = yawChannel;
+	physThrottle = throttleChannel;
+	physRCMode   = modeChannel; // 可能是 NAN：interpretControls 的三档比较对 NAN 全为假，mode 保持不变
+	physRCLastUpdate = t;       // 本源的时间戳；controlTime 由仲裁按"被选中的源"重写
 }
 
 // 遥控标定：10 秒内把每个通道都推到最小/中位/最大，实测写入 channelZero(中位) 与 channelMax(最大)。
@@ -402,7 +402,14 @@ void printRCCalibration() {
 }
 
 // 是否有"活的"物理遥控信号：收到过合法帧且未超时。
-// 供诊断与外部判断控制权归属使用；失控保护本身走 t - controlTime（见 rcLossFailsafe）。
+// 供诊断（控制台 `rc`）、LED 与其它需要"物理链路在不在"的地方使用。
+// 判据只用本源自己的时间戳 physRCLastUpdate：
+//   - 不能用 controlTime —— 它是仲裁的输出，网页遥控接管时指向的是网页时间戳，
+//     物理遥控在线判定会拿别人的时间当自己的（判据串味，失联也判不出来）；
+//   - 另加 physRCLastUpdate > 0 前置条件：上电后从未收到帧时 t - 0 是个大值，
+//     虽然也能落到"超时"分支，但显式判 0 更贴合"收到过帧"的语义（与旧写法一致）。
+// 注意：控制源仲裁**不调用本函数**（它直接读 physRCLastUpdate），
+// 免得将来改这里的判据时把优先级规则一起带偏。
 bool rcSignalOK() {
-	return rcGoodFrames > 0 && controlTime > 0.0f && (t - controlTime) < RC_SIGNAL_TIMEOUT;
+	return rcGoodFrames > 0 && physRCLastUpdate > 0.0f && (t - physRCLastUpdate) < RC_SIGNAL_TIMEOUT;
 }

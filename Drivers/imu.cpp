@@ -10,7 +10,7 @@
 //     （0x71/0x73=MPU9250/9255，0x70=MPU6500；本项目实际使用 MPU6500，寄存器兼容）；
 //   - setupIMU() 末尾做一次上电陀螺零偏标定 calibrateGyroOnce()（约 1s，需静置）；
 //   - readIMU() 每周期：读原始值 → 陀螺去偏（静态标定 gyroBias + 在线微调 gyroBiasTrim）→
-//     减 accBias → 乘 accScale → 若配置了 imuRotation 则把向量旋到机体坐标系 →
+//     减 accBias → 除 accScale（灵敏度，必须除不能乘）→ 若配置了 imuRotation 则把向量旋到机体坐标系 →
 //     写入全局 gyro / acc；
 //   - 陀螺去偏是"静态标定 + 静止在线微调"两级：gyroBias 由上电/CLI 标定得到，
 //     gyroBiasTrim 只在"未解锁 且 连续 1s 角速度低于 2.9°/s"时以极慢速率更新，
@@ -31,7 +31,8 @@
 //     因此解锁自检必须依赖 imuOK，否则会拿着陈旧数据飞行。
 //   - calibrateGyroOnce() 会阻塞约 1s（200×5ms），采样写入局部变量后一次性写入 gyroBias，
 //     必须在解锁前调用；calibrateAccel*() 会阻塞 3 秒+，同样仅限地面使用。
-//   - calibrateAccel 假定"机体水平静止"，未做六面标定，故只能校正零偏不能校正比例。
+//   - calibrateAccel 假定"机体水平静止"，未做六面标定，故只能校正零偏不能校正比例；
+//     且该假设要求 IMU 正装，配置了 IMU_ROT_* 时函数直接拒绝执行（见函数内注释）。
 //   - 调试绘图**默认关闭**：上电不再自动灌数值行，串口只有 CLI / 日志文本；
 //     需要波形时手动 `plot on`（地面 50Hz≈40% 带宽，解锁后自动 10Hz≈8%）。
 //     默认关闭的原因：一路 17 通道数值行会把 failsafe / 定高 / CLI 的 print()
@@ -277,9 +278,18 @@ void configureIMU() {
     }
 }
 
+// 单轴加速度比例修正：accScale 是**灵敏度**（六面校准 s = (m+ - m-)/2g = 实测/真值），
+// 因此修正必须是"除以 s"而不是"乘 s"（乘 s 会把 ±3% 的灵敏度误差翻成 ∓6%）。
+// s 非有限或 |s| 过小（NVS 里可能残留脏值）时**只跳过该轴**原样返回：
+// 既不会除出 inf/nan 打飞姿态估计，也不会因为一个坏轴把另外两轴的有效修正一起废掉。
+static inline float applyAccelScale(float v, float s) {
+    if (!std::isfinite(s) || fabsf(s) <= 1e-3f) return v;
+    return v / s;
+}
+
 // 读取一帧 IMU 数据并完成校准/对齐，写入全局 gyro / acc。
 // 处理链：原始值 → 减静态零偏 gyroBias → 减静止微调量 gyroBiasTrim →
-//         减 accBias → 乘 accScale → 坐标系旋转 → 调试绘图。
+//         减 accBias → 除 accScale → 坐标系旋转 → 调试绘图。
 // 注意：imuOK=false 时直接返回（不清零数据）。
 void readIMU() {
     if (!imuOK) return;
@@ -313,10 +323,14 @@ void readIMU() {
     Vector correctedGyro = rawGyro - gyroBias - gyroBiasTrim;
     Vector correctedAcc = rawAcc - accBias;
     
-    // 应用加速度计比例修正
-    correctedAcc.x *= accScale.x;
-    correctedAcc.y *= accScale.y;
-    correctedAcc.z *= accScale.z;
+    // 应用加速度计比例修正。
+    // accScale 是**灵敏度**（六面校准里 s = (m+ - m-)/2g，即"实测值/真值"），
+    // 所以修正必须是除以 s：corrected = (raw - bias) / s。
+    // 旧代码写的是 *= s，±3% 的灵敏度误差会被翻成 ∓6% —— 校准完误差反而加倍，
+    // 是"六面校准后反而更飘"的直接原因。
+    correctedAcc.x = applyAccelScale(correctedAcc.x, accScale.x);
+    correctedAcc.y = applyAccelScale(correctedAcc.y, accScale.y);
+    correctedAcc.z = applyAccelScale(correctedAcc.z, accScale.z);
     
     // 若配置了安装旋转，则把两路向量旋到机体坐标系
     if (imuRotation.norm() > 0.001f) {
@@ -375,10 +389,22 @@ void calibrateGyroOnce() {
 // 多任务改造：采样写入局部变量（不再与控制任务的 readIMU 争写全局 gyro/acc）。
 // 安全约束：已解锁时拒绝执行——accBias 直接参与姿态修正与 velZ 积分，
 //           飞行中写坏它等于给估计器灌一个恒定假加速度。
+// 安装约束：仅适用于**正装**（IMU_ROT_* 全 0），斜装/倒装会直接拒绝执行，见函数内注释。
 void calibrateAccel() {
     if (!imuOK) return;
     if (armed) { print("已解锁状态禁止标定加速度计，请先 disarm\n"); return; }
-    
+
+    // ca1 的数学模型是"机体水平静止 => 传感器坐标系下的重力恰好是 (0, 0, g)"。
+    // 这个前提只在 IMU 正装（IMU_ROT_ROLL/PITCH/YAW 全 0）时成立：
+    // 斜装/倒装时真实重力方向在**传感器**坐标系里是任意方向（比如倒装是 -g 在 Z 上），
+    // 下面的 `accBias = 均值 - (0,0,g)` 会把整整一个重力分量当成零偏写进去，
+    // 结果是水平静置时姿态解算持续倾斜，严重的直接翻机。
+    // 这种几何关系不是靠采样能补回来的，只能换方法：请用 ca（六面校准）。
+    if (imuRotation.norm() > 0.001f) {
+        print("IMU 配置了安装旋转（IMU_ROT_*），ca1 仅适用于正装，请改用 ca（六面校准）\n");
+        return;
+    }
+
     print("Calibrating accel...\n");
     print("Place drone on flat surface and keep still...\n");
     
@@ -401,14 +427,25 @@ void calibrateAccel() {
     accBias = sum / samples - Vector(0, 0, ONE_G); // 减去重力（Z 轴）
     imuUnlock();
     print("Accel bias: %f %f %f\n", accBias.x, accBias.y, accBias.z);
+    // 【刻意不重置 accScale】accScale 是六面校准（ca）算出来的有效标定结果，
+    // ca1 只重算零偏，没有重新测比例因子的能力（单一姿态只能解出零偏）。
+    // 若在这里把 accScale 复位成 1，等于把灵敏度校准一起丢掉 ——
+    // 表现是"刚做完六面校准、随手 ca1 一下，±3% 的比例误差又回来了"。
+    // 需要重算比例因子请用 ca。
+    print("比例因子保持上次值（如需重算请用 ca）: %f %f %f\n", accScale.x, accScale.y, accScale.z);
 }
 
 // 与 calibrateAccel 相同的采样逻辑，但不等待 3 秒（供上电自动标定流程使用）。
 // ⚠️ 当前**没有任何调用者**（setupIMU 只自动标陀螺，不自动标加计），属死代码；
-//    保留是为了将来做"上电自动六面/水平标定"时有现成入口。同样加了 armed 保护。
+//    保留是为了将来做"上电自动六面/水平标定"时有现成入口。同样加了 armed 保护，
+//    也加了与 ca1 相同的安装旋转检查（同一套"重力 = (0,0,g)"假设，斜装同样不成立）。
 void calibrateAccelOnce() {
     if (!imuOK) return;
     if (armed) { print("已解锁状态禁止标定加速度计，请先 disarm\n"); return; }
+    if (imuRotation.norm() > 0.001f) {
+        print("IMU 配置了安装旋转（IMU_ROT_*），单位置标定仅适用于正装，请改用 ca（六面校准）\n");
+        return;
+    }
     
     print("Calibrating accel once...\n");
     Vector sum(0, 0, 0);

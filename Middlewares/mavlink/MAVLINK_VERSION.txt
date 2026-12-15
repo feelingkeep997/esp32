@@ -1,0 +1,5 @@
+MAVLink c_library_v2
+source: https://github.com/mavlink/c_library_v2
+commit: a2d0ecf011a4aaa7840480e43f4e38d8c9e79d29
+date:   2026-10-28
+note:   仅 common/minimal 方言；升级请重新 clone 后覆盖本目录。

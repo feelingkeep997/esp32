@@ -20,6 +20,9 @@
 // 输入/输出:
 //   输入：全局 controlRoll/Pitch/Yaw/Throttle/Mode（[-1,1] / [0,1] / [0,1]）、
 //         attitude / rates（来自估计）、armed / mode。
+//         其中 control* 的唯一写入者是本文件的 selectControlSource()：
+//         它按 物理遥控 > 网页遥控 > MAVLink 的优先级从三份暂存输入（phys* / webRC* / mav*）
+//         里选一路写进来，因此控制链下游看到的输入每周期只来自一个源。
 //   输出：motors[4]（0~1 归一化推力）、thrustTarget、ratesTarget、torqueTarget 等。
 //
 // 重要参数（均可由参数系统在线改写，见 parameters.cpp）:
@@ -86,7 +89,8 @@ static void desaturate(float& a, float& b, float& c, float& d);
 #define ROLLRATE_MAX radians(360)   // 横滚最大角速率
 #define YAWRATE_MAX radians(300)    // 偏航最大角速率
 #define TILT_MAX radians(30)        // 自稳模式最大倾角（安全上限）
-#define ARM_THROTTLE_LIMIT   0.05f  // 网页解锁时允许的最大油门（防止带油门解锁）
+// ARM_THROTTLE_LIMIT 已移到 globals.h：解锁门禁统一由 safety.cpp 的 canArm() 实现，
+// 常量必须只有一处定义，否则四条解锁路径会各用各的阈值。
 #define RATES_D_LPF_ALPHA 0.2       // 角速率环 D 项低通系数
 
 float motThrMin = 0.10f; // 怠速推力下限（电机不停转，保证可控）
@@ -134,7 +138,93 @@ float altHoldRateMax = 1.5f;   // ALT_RATE_MAX：满杆升降速率（m/s）
 float altHoldDeadband = 0.08f; // ALT_DEADBAND：油门中位保持死区（0~0.5），越大越难误触发升降
 float hoverThrustEst = NAN;    // 学习到的悬停推力（NAN=未激活）；离开 ALTHOLD 即作废，下次切入重学
 
+// ============== 控制源仲裁参数 ==============
+// 物理遥控"新鲜度"窗口（s）：rcSignalOK() 本身用 1s 判超时，对飞控来说太松
+// （1s 内飞机已经飞出去几十米），这里再收紧一次。SBUS 约 70Hz 出帧，
+// 0.5s 还收不到合法帧必然是断链或接收机保护，而不是"这一帧还在路上"。
+#define PHYS_RC_FRESH_TIMEOUT 0.5f
+// MAVLink MANUAL_CONTROL 的新鲜度窗口（s）：地面站摇杆映射通常是 10~50Hz，
+// 1.0s 没有新报文就认为地面站已经不再操作（避免地面站断线后仍按最后杆量飞）。
+#define MAV_RC_FRESH_TIMEOUT  1.0f
+
+// ============================================================
+// 控制源仲裁：物理遥控 > 网页遥控 > MAVLink
+// ============================================================
+// 【为什么需要这个函数】三路输入此前各自**直接写** controlRoll/Pitch/Yaw/Throttle，
+// 没有任何仲裁——谁最后写谁生效。rc.cpp 里只打印了一句"已切换为物理遥控主控"，
+// 实际什么都没做；网页遥控与物理遥控同时在线时杆量会随机互相踩。
+// 现在三路只写各自的暂存区（phys* / webRC* / mav*）+ 各自时间戳，
+// 由本函数在每个控制周期开头选一个源写进 control*，保证本周期内输入来源唯一。
+//
+// 【优先级理由】物理遥控延迟最低、失联可被 SBUS failsafe 标志位捕获，最可靠；
+// 网页遥控依赖 WiFi，链路会抖但仍是实时人工操作；MAVLink 的 MANUAL_CONTROL
+// 一般来自地面站摇杆映射，延迟与丢包最不可控，放最后。
+//
+// 【无源时保持最后杆量】三源全离线时**不清零** control*，让它停在最后一次的值：
+// 一是 interpretControls 的油门映射与 descend() 都基于"当前杆量"，
+// 突然清零等于一次剧烈的阶跃；二是 autoFailsafe() 用"杆量变化"退出 AUTO，
+// 若跌落瞬间把杆量清零，会立刻被当成"人工接管"从而打断 descend() 的下降流程。
+static void selectControlSource() {
+	static const char* srcNames[] = { "物理遥控", "网页遥控", "MAVLink", "无（保持最后杆量）" };
+	// 只用于"切换时打印一次"。初值 3（无源）= 上电正常状态，这样开机不会白打一条日志，
+	// 只有真的收到某路输入时才打印第一次"切换"。
+	static int lastSource = 3;
+
+	// 物理源在线判定：**直接用 physRCLastUpdate 算，既不用 controlTime 也不调用 rcSignalOK()**。
+	//   - 不用 controlTime：它是仲裁的输出，网页遥控接管时指向网页时间戳，物理判定会串味；
+	//   - 不调 rcSignalOK()：那是给控制台 `rc` 的诊断接口，内部自带 1s 超时，
+	//     在这里再叠一层 0.5s 属于重复判定，将来改诊断口径还会把优先级规则一起带偏。
+	// 这里用 `physRCLastUpdate > 0` 而不是 `rcGoodFrames > 0`：后者是 rc.cpp 的 static 变量，
+	// 本文件不可见；而 physRCLastUpdate 只由 normalizeRC() 写入，>0 与"收到过合法帧"等价。
+	// 仲裁只认两个量：这个源"有没有收到过帧" + "最近一帧有多新"。
+	bool physOn = physRCLastUpdate > 0.0f && (t - physRCLastUpdate) < PHYS_RC_FRESH_TIMEOUT;
+	bool mavOn  = mavRCLastUpdate > 0.0f && (t - mavRCLastUpdate) < MAV_RC_FRESH_TIMEOUT;
+#if WEB_RC_ENABLED
+	bool webOn  = isUsingWebRC(); // 内部已含"最近 3s 内有心跳"判定
+#endif
+
+	int source;
+	if (physOn) {
+		source = 0;
+		controlRoll     = physRoll;
+		controlPitch    = physPitch;
+		controlYaw      = physYaw;
+		controlThrottle = physThrottle;
+		// physRCMode 可能是 NAN（接收机没接模式开关）。原样写回，不做任何比较：
+		// interpretControls 的三档比较对 NAN 全为假，正好让 mode 保持不变。
+		controlMode = physRCMode;
+		controlTime = physRCLastUpdate;
+#if WEB_RC_ENABLED
+	} else if (webOn) {
+		source = 1;
+		controlRoll     = webRCRoll;
+		controlPitch    = webRCPitch;
+		controlYaw      = webRCYaw;
+		controlThrottle = webRCThrottle;
+		controlMode = NAN; // 网页遥控没有模式通道，模式由按钮切换
+		controlTime = (float)webRCLastUpdate / 1000.0f; // ms → s，与 t 同一时基
+#endif
+	} else if (mavOn) {
+		source = 2;
+		controlRoll     = mavRoll;
+		controlPitch    = mavPitch;
+		controlYaw      = mavYaw;
+		controlThrottle = mavThrottle;
+		controlMode = NAN;
+		controlTime = mavRCLastUpdate;
+	} else {
+		source = 3; // 无源：什么都不写（见上方"无源时保持最后杆量"）
+	}
+
+	// 切换源时只打印一次，避免每帧刷屏（1kHz 刷屏会把串口和网页控制台全冲掉）
+	if (source != lastSource) {
+		printNonBlocking("控制源切换为 %s\n", srcNames[source]);
+		lastSource = source;
+	}
+}
+
 void control() {
+	selectControlSource(); // 先仲裁输入源（物理 > 网页 > MAVLink），再进入解释链
 	interpretControls();
 #if WEB_RC_ENABLED
 	interpretWebRC();
@@ -185,27 +275,16 @@ void interpretControls() {
 #endif
 		static bool armWarnNotified = false;
 		if (controlThrottle < 0.05 && controlYaw > 0.95) {
-			if (!imuOK) {
-				if (!armWarnNotified) {
-					printNonBlocking("IMU故障，禁止解锁！\n");
-#if WEB_RC_ENABLED
-					setWebRCWarn("IMU故障 禁止解锁");
-#endif
-					armWarnNotified = true;
-				}
-			} else if (batteryVoltage > VBAT_ABSENT_THRESHOLD && batteryVoltage < VBAT_WARN_THRESHOLD) {
-				if (!armWarnNotified) {
-					printNonBlocking("电量低(%.2fV)，禁止解锁\n", batteryVoltage);
-#if WEB_RC_ENABLED
-					char warnBuf[64];
-					snprintf(warnBuf, sizeof(warnBuf), "电量低(%.2fV) 禁止解锁", batteryVoltage);
-					setWebRCWarn(warnBuf);
-#endif
-					armWarnNotified = true;
-				}
-			} else {
+			// 摇杆解锁也走统一门禁 canArm()（IMU/电量/油门），与其他入口共用一套判定。
+			if (canArm()) {
 				armed = true;
 				armWarnNotified = false;
+			} else if (!armWarnNotified) {
+				printNonBlocking("%s\n", armBlockReason());
+#if WEB_RC_ENABLED
+				setWebRCWarn(armBlockReason());
+#endif
+				armWarnNotified = true;
 			}
 		}
 		if (controlThrottle < 0.05 && controlYaw < -0.95) armed = false;
@@ -443,7 +522,7 @@ const char* getModeName() {
 // 处理网页遥控的"按钮上升沿"事件（解锁/上锁/急停/切模式）。
 // 输入：webRCButtons 位掩码（由 web_rc.cpp 的 HTTP 接口更新）
 // 仅处理上升沿（本次按下且上次未按），避免长按重复触发。
-// 与遥控杆量无关：杆量已在 web_rc.cpp 里直接写入 controlRoll/Pitch/Yaw/Throttle。
+// 与遥控杆量无关：杆量已在 web_rc.cpp 里写入暂存量 webRC*，由 selectControlSource() 仲裁。
 void interpretWebRC() {
 	if (!isUsingWebRC()) return;
 	static uint16_t lastWebRCButtons = 0;
@@ -457,17 +536,12 @@ void interpretWebRC() {
 	}
 
 	if (risingEdge & 0x0001) {
-		if (!imuOK) {
-			setWebRCWarn("IMU故障 禁止解锁");
-		} else if (batteryVoltage > VBAT_ABSENT_THRESHOLD && batteryVoltage < VBAT_WARN_THRESHOLD) {
-			char warnBuf[64];
-			snprintf(warnBuf, sizeof(warnBuf), "电量低(%.2fV) 禁止解锁", batteryVoltage);
-			setWebRCWarn(warnBuf);
-		} else if (controlThrottle > ARM_THROTTLE_LIMIT) {
-			setWebRCWarn("油门过高，无法解锁");
-		} else {
+		// 网页解锁同样走 canArm()，避免与摇杆/CLI/MAVLink 出现判定分叉。
+		if (canArm()) {
 			armed = true;
 			webRCWarnMsg[0] = '\0';
+		} else {
+			setWebRCWarn(armBlockReason());
 		}
 	}
 	if (risingEdge & 0x0002) { armed = false; mode = STAB; }

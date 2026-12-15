@@ -25,7 +25,9 @@
 //   - printWiFiInfo/configWiFi 在此模式下与 UDP 版本语义不同（ap/sta 配置无效）。
 
 #include "globals.h"
-#include "mavlink_compat.h"
+// 只需要 MAVLINK_MAX_PACKET_LEN 这一个常量，直接取官方库的类型头，
+// 不包含整个 common 方言（那会让本文件的编译时间翻好几倍）。
+#include "mavlink/mavlink_types.h"
 
 #if WIFI_ENABLED && ESPNOW_ENABLED
 

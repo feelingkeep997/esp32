@@ -182,6 +182,10 @@ extern int rcInverted;        // SBUS 反相开关（1=RX 内部取反，标准�
 extern int rcTxPin;           // 发送引脚
 extern int rcRxPin;           // 接收引脚
 extern uint16_t channels[16]; // 原始通道值
+// 当前控制源"最近一次有效输入"的时刻（s，与 t 同域）。由 control.cpp 的
+// selectControlSource() 按选中的源写入（物理=physRCLastUpdate / 网页=webRCLastUpdate/1000 /
+// MAVLink=mavRCLastUpdate），rcLossFailsafe() 用 t - controlTime 判超时。
+// 三路 setter 不再各自乱写它，否则"实际控制源"和"最新到达的源"会张冠李戴。
 extern float controlTime;     // 最近一次收到遥控数据的时间（用于失控判断）
 extern float channelZero[16]; // 各通道中位（参数 RC_MID_*）
 extern float channelMax[16];  // 各通道满量程（参数 RC_MAX_*）；最小值按 2*mid-max 推导
@@ -189,10 +193,30 @@ extern float rollChannel, pitchChannel, throttleChannel, yawChannel, modeChannel
 
 void setupRC();               // 初始化遥控串口
 bool readRC();                // 读取并解析遥控数据（返回本次是否收到合法帧）
-void normalizeRC();           // 原始通道 → 归一化控制量（写入 controlRoll/Pitch/Yaw/Throttle/Mode）
+void normalizeRC();           // 原始通道 → 归一化暂存量（写入 physRoll/Pitch/Yaw/Throttle/Mode）
 void calibrateRC();           // 遥控标定（10s 实测行程，需上锁状态）
 bool rcSignalOK();            // 是否有"活的"物理遥控信号（诊断用）
 void printRCCalibration();    // 打印遥控标定值与收帧统计
+
+// ============================================================
+// 控制源暂存输入与仲裁（多源遥控）
+// ============================================================
+// 三路输入（物理遥控 / 网页遥控 / MAVLink）**都不再直接写** controlRoll/Pitch/Yaw/Throttle，
+// 而是各写各的暂存变量 + 时间戳；唯一写 control* 的地方是
+// application/control.cpp 的 selectControlSource()，每个控制周期在 interpretControls() 之前
+// 按 物理 > 网页 > MAVLink 的优先级选一个源。
+// 这样做的原因：此前三路"谁最后写谁生效"，物理遥控与网页遥控会互相踩杆量，
+// 只能靠打印一句"物理遥控优先"自我安慰，实际没有任何仲裁。
+//
+// phys*：物理遥控（rc.cpp 的 normalizeRC() 写），已归一化到 [-1,1] / 油门 [0,1]
+extern float physRoll, physPitch, physYaw, physThrottle;
+extern float physRCMode;         // 模式通道归一化值（接收机没接则 NAN，仲裁时原样写回 controlMode）
+extern float physRCLastUpdate;   // 最近一次收到合法物理遥控帧的时刻（s，与 t 同一时基）
+// mav*：MAVLink MANUAL_CONTROL（mavlink.cpp 写），语义与 phys* 完全一致。
+// 定义为无条件存在（WIFI 关闭时恒不再更新 → 时间戳过期 → 永不被选中），
+// 这样仲裁函数不必为 mav 再加一层编译开关。
+extern float mavRoll, mavPitch, mavYaw, mavThrottle;
+extern float mavRCLastUpdate;    // 最近一次收到 MANUAL_CONTROL 的时刻（s）
 
 // ============================================================
 // 电池（定义在 battery.cpp）
@@ -207,7 +231,8 @@ float readBatteryVoltage();   // 读取电池电压
 #define VBAT_LOW_THRESHOLD      3.3f  // 电压偏低阈值
 #define VBAT_CRITICAL_THRESHOLD 3.0f  // 电压危险阈值
 #define VBAT_ABSENT_THRESHOLD   0.5f  // 判定"未接电池"的阈值
-#define BATTERY_FLYING_THRUST_MIN    0.15f // 判定"正在飞行"的最小推力
+#define BATTERY_FLYING_THRUST_MIN    0.15f // 判定"正在飞行"的最小推力（迟滞上限：超过它才进入"在飞"状态）
+#define BATTERY_LANDED_THRUST_MAX    0.05f // 推力低于此值才认为已落地（与上一条构成迟滞，避免收油下降时被误判成地面）
 #define BATTERY_ACTION_DEBOUNCE_TIME  0.9f // 电池保护动作去抖时间（s）
 
 // ============================================================
@@ -226,6 +251,7 @@ void updateLED();             // 按系统状态刷新 LED
 extern bool isInverted;       // 是否处于倒飞状态
 extern float rcLossTimeout;   // 遥控失联超时时间（s）
 extern float descendTime;     // 受控下降耗时（s）
+#define ARM_THROTTLE_LIMIT 0.05f  // 解锁时允许的最大油门（防止带油门解锁直接弹射），canArm() 统一使用
 
 void failsafe();              // 汇总触发各类失控保护
 void rcLossFailsafe();        // 遥控丢失保护
@@ -233,6 +259,10 @@ void descend();               // 受控下降
 void autoFailsafe();          // 自动模式失败保护
 void invertedFailsafe();      // 倒飞保护
 void batteryFailsafe();       // 电池保护
+// 统一解锁门禁：CLI / MAVLink / 网页按钮 / 摇杆手势**全部**必须走这里，
+// 不允许任何一条路径自己写一套检查（历史上就是分叉导致 MAVLink 解锁不查 IMU 和电量）。
+bool canArm();                // 当前是否允许解锁（armed 已置位时返回 true，幂等）
+const char* armBlockReason(); // 最近一次 canArm() 失败的原因（静态缓冲，可直接 print/回显）
 #if WEB_RC_ENABLED
 void webRCLossFailsafe();     // 网页遥控丢失保护
 #endif
@@ -360,17 +390,36 @@ void mavlinkPrint(const char* str); // 通过 MAVLink 输出日志
 #if WEB_RC_ENABLED
 // 网页遥控"在线"判定时长（ms）。web_rc.cpp 的 isWebRCEnabled() 与 safety.cpp 的
 // webRCLossFailsafe() 必须用同一个值：此前分别是 10000 / 8000，会出现
-// "保护已经触发下降、但在线标志仍为真"的重叠窗口，readWebRC() 每毫秒又把
-// webRCEnabled/useWebRC 拉回 true，把刚置好的失联状态冲掉。
-#define WEB_RC_ONLINE_TIMEOUT_MS 8000UL
+// "保护已经触发下降、但在线标志仍为真"的重叠窗口。
+// 2026-11 改为 3000：原来是 8 秒，网页遥控一旦失联，飞机会按最后一杆量**盲飞满 8 秒**
+// （rcLossFailsafe 在网页遥控接管期间被跳过，只能由本超时兜底）。8 秒对微型四轴
+// 已经飞出去几十米。3 秒 ≈ 3 个心跳周期（网页端 200ms 一个），抖动不会误判。
+#define WEB_RC_ONLINE_TIMEOUT_MS 3000UL
 
-extern bool webRCEnabled;       // 网页遥控功能是否启用
-extern bool useWebRC;           // 当前是否正在使用网页遥控
+// ------------------------------------------------------------
+// 【两个标志的语义必须分清，别再拿它们当"在线"用】
+// 历史 bug：readWebRC() 每 1ms 把这两个标志同步成"当前是否在线"，
+// 于是超时那一瞬间标志被读函数抢先清成 false，webRCLossFailsafe() 的
+// `if (!webRCEnabled) return;` 直接成立 → 失联保护永远进不去（改了超时也没用）。
+//   webRCEnabled  网页遥控**功能是否启用**（运行期开关）
+//                 setupWebRC() 启动成功置 true；webRCLossFailsafe() 触发时置 false；
+//                 重新收到任何网页遥控报文时置回 true（否则失联过一次就必须重启才能再用）。
+//   useWebRC      是否**曾经接管过**（给 LED 告警 `webRCEnabled && useWebRC && !isUsingWebRC()` 用）
+//                 收到网页遥控报文时置 true；失联保护触发时置 false。
+//   isWebRCEnabled()  **当前是否在线**（3s 内有心跳）—— 纯计算、无副作用，唯一可信的在线判据。
+//   isUsingWebRC()    = useWebRC && isWebRCEnabled()，供仲裁与按钮处理使用。
+// ------------------------------------------------------------
+extern bool webRCEnabled;       // 网页遥控功能是否启用（不是"在线"！在线看 isWebRCEnabled()）
+extern bool useWebRC;           // 是否曾经接管过（不是"在线"！）
 extern bool webRCUpdated;       // 网页遥控是否更新了数据
 extern bool webConsoleEnabled;  // 网页控制台是否启用
 extern char webRCWarnMsg[];     // 网页告警信息
 extern uint16_t webRCButtons;   // 网页遥控按钮状态
-extern unsigned long webRCLastUpdate; // 网页遥控最近一次更新时间
+extern unsigned long webRCLastUpdate; // 网页遥控最近一次更新时间（ms，esp_timer 时基）
+// 网页遥控的暂存输入（语义与 phys* 一致：三轴 [-1,1]、油门 [0,1]）。
+// 由 web_rc.cpp 的 setWebRCInput() 写，由 control.cpp 的 selectControlSource() 读取，
+// 不再直接写 controlRoll/Pitch/Yaw/Throttle。
+extern float webRCRoll, webRCPitch, webRCYaw, webRCThrottle;
 
 void setupWebRC();              // 初始化网页遥控
 void readWebRC();               // 读取网页遥控数据

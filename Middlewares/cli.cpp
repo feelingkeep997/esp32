@@ -20,7 +20,8 @@
 //   - print() 使用 1000 字节栈缓冲，单条日志过长会被截断。
 //   - handleInput() 的输入行缓冲为 200 字节，超长输入会被丢弃多余字符（不会报错）。
 //   - `preset`（重置参数）会擦除 NVS 并重启，注意会连带清除 WiFi 凭证。
-//   - `arm` 命令只检查 imuOK，不检查电量/油门，属调试命令，飞行前慎用。
+//   - `arm`/`auto` 等解锁与模式切换统一走 safety.cpp 的 canArm() 门禁（IMU/电量/油门），
+//     不再由各命令自行判断；飞行中禁止 vib/log dump 等阻塞通信任务的命令。
 //   - pause() 期间不执行 estimate()/control()/sendMotors()，即控制环停摆；
 //     因此 pause 只适合地面使用（如电机测试）。pause() 内部仍会调 handleInput()
 //     以保持交互，但 doCommand 有 cliBusy 重入闩锁，命令执行期间收到的输入会被丢弃。
@@ -219,8 +220,10 @@ void doCommand(const char* str, bool echo) {
 		printIMUCalibration();
 		print("landed: %d\n", landed);
 	} else if (strcmp(command, "arm") == 0) {
-		if (!imuOK) { print("IMU故障，禁止解锁！\n"); }
-		else armed = true;
+		// 解锁门禁统一走 canArm()：IMU / 电量 / 油门三项都查。
+		// 原来这里只查 imuOK，等于留了一条绕过电量与油门检查的解锁通道。
+		if (canArm()) armed = true;
+		else print("禁止解锁：%s\n", armBlockReason());
 	} else if (strcmp(command, "disarm") == 0) {
 		armed = false;
 	} else if (strcmp(command, "raw") == 0) {
@@ -230,7 +233,10 @@ void doCommand(const char* str, bool echo) {
 	} else if (strcmp(command, "acro") == 0) {
 		mode = ACRO;
 	} else if (strcmp(command, "auto") == 0) {
-		mode = AUTO;
+		// AUTO 下 interpretControls() 直接 return，推力被冻结在当前值，
+		// 未解锁时切进去只会得到一个"看起来没反应"的状态，还容易误判成解锁。
+		if (!armed) print("AUTO 仅适用于已解锁状态（失控下降由保护自动进入）\n");
+		else mode = AUTO;
 	} else if (strcmp(command, "rc") == 0) {
 		print("channels: ");
 		for (int i = 0; i < 16; i++) print("%u ", channels[i]);
@@ -256,11 +262,19 @@ void doCommand(const char* str, bool echo) {
 		print("front-right %g front-left %g rear-right %g rear-left %g\n",
 			motors[MOTOR_FRONT_RIGHT], motors[MOTOR_FRONT_LEFT], motors[MOTOR_REAR_RIGHT], motors[MOTOR_REAR_LEFT]);
 	} else if (strcmp(command, "log") == 0) {
+		// log dump 会把几百行日志走阻塞 UART 吐完（115200 下要数秒），
+		// 本函数跑在通信任务里，期间 readRC() 停摆，1s 后就触发 rcLossFailsafe 自动降落。
+		// 飞行中只允许 tail（有行数上限），dump 必须落地后再做。
+		if (armed && strcmp(arg0, "tail") != 0) {
+			print("飞行中禁止导出日志，请落地后执行（可用 log tail 看最近几行）\n");
+			return;
+		}
 		printLogHeader();
 		if (strcmp(arg0, "dump") == 0) {
 			printLogData();          // 全部已写入的行（环形，顺序非时间序）
 		} else if (strcmp(arg0, "tail") == 0) {
 			int n = (arg1[0] != '\0') ? atoi(arg1) : 60; // 默认最近 0.6 秒（60 行 @100Hz）
+			if (armed && n > 20) n = 20; // 飞行中限制导出长度，避免阻塞通信任务
 			printLogTail(n);         // 按时间顺序导出最近 n 行——事故现场用
 		}
 	} else if (strcmp(command, "cr") == 0) {
@@ -272,6 +286,9 @@ void doCommand(const char* str, bool echo) {
 	} else if (strcmp(command, "ca1") == 0) {
 		calibrateAccel();
 	} else if (strcmp(command, "vib") == 0) {
+		// 振动自检会独占通信任务最长 10 秒（期间 readRC 停摆 → 触发失控降落）。
+		// 与 ca/cg 一样：已解锁时直接拒绝，只能地面做。
+		if (armed) { print("已解锁状态禁止振动自检，请先 disarm\n"); return; }
 		// 振动自检：默认 2 秒。输出 4 行摘要，同时挂在 /vib.txt 供手机复制/截图。
 		measureVibration(arg0[0] != '\0' ? atoi(arg0) : 2);
 	} else if (strcmp(command, "plot") == 0) {

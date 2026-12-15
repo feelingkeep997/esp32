@@ -41,9 +41,10 @@ extern void nvsPutString(const char* key, const char* val);
 const int W_DISABLED = 0, W_AP = 1, W_STA = 2;
 int wifiMode = W_AP;      // 默认 AP：无路由器环境下也能连接地面站
 // AP 加密方式（参数 WIFI_AP_AUTH，重启生效）：0=开放热点（无密码），1=WPA2-PSK。
-// 默认开放仅用于排查 iPhone 等客户端的 WPA2 握手兼容问题；
-// 串口执行 `p WIFI_AP_AUTH 1` 后 reboot 即可恢复密码保护。
-int wifiApAuth = 0;
+// 默认必须是 WPA2：开放热点意味着同一范围内任何人都能连上后直接 arm/reboot/改参数，
+// 飞行中就是直接坠机。仅在排查 iPhone 等客户端的 WPA2 握手兼容性时临时设 0，
+// 串口执行 `p WIFI_AP_AUTH 0` 后 reboot，用完立刻改回。
+int wifiApAuth = 1;
 int udpLocalPort = 14550; // 本地 UDP 监听端口（MAVLink 默认端口），参数 WIFI_LOC_PORT
 int udpRemotePort = 14550;// 远端 UDP 目标端口（地面站端口），参数 WIFI_REM_PORT
 
